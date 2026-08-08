@@ -1,0 +1,519 @@
+//! Storage layer: SlateDB for metadata, content-addressed objects for bytes.
+//!
+//! Blobs deliberately never enter the LSM tree. SlateDB rewrites values during
+//! compaction and offers no partial-value reads, so a 30 MB binary would be
+//! rewritten repeatedly and buffered whole in memory. Metadata goes in SlateDB,
+//! where ordered key prefixes make pin resolution a cheap range scan; bytes go
+//! in plain objects keyed by their SHA-256.
+
+use crate::config::{RetentionConfig, StoreConfig};
+use crate::keys;
+use crate::model::{Build, Coords, Pin, Version};
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use md5::Md5;
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path as OsPath;
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
+use sha2::{Digest, Sha256};
+use slatedb::{Db, DbBuilder};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("slatedb: {0}")]
+    Db(#[from] slatedb::Error),
+    #[error("object store: {0}")]
+    Object(#[from] object_store::Error),
+    #[error("reading upload body: {0}")]
+    Body(String),
+    #[error("corrupt metadata at {key}: {source}")]
+    Corrupt {
+        key: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("build {0} not found")]
+    NotFound(String),
+    #[error("object {sha256} is missing for build {build}")]
+    MissingObject { sha256: String, build: String },
+    #[error("configuring object store: {0}")]
+    Config(String),
+}
+
+/// What a push did. `deduped` means the bytes were already present, so an
+/// identical rebuild cost nothing.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PushOutcome {
+    pub build: Build,
+    pub deduped: bool,
+    /// Builds removed by retention as a result of this push.
+    pub pruned: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SweepReport {
+    pub deleted: Vec<String>,
+    /// Unreferenced but still inside the grace window, so left alone.
+    pub skipped_young: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct FsckReport {
+    /// Rows whose blob is absent — the store is damaged.
+    pub missing_objects: Vec<String>,
+    /// Objects no row references, at any age.
+    pub orphan_objects: Vec<String>,
+    pub rows: usize,
+    pub objects: usize,
+}
+
+pub struct Store {
+    db: Arc<Db>,
+    os: Arc<dyn ObjectStore>,
+    prefix: String,
+    pub retention: RetentionConfig,
+}
+
+/// Join a store prefix with a path segment, tolerating an empty prefix.
+fn join(prefix: &str, rest: &str) -> String {
+    if prefix.is_empty() {
+        rest.to_string()
+    } else {
+        format!("{}/{}", prefix.trim_matches('/'), rest)
+    }
+}
+
+impl Store {
+    /// Build the shared `ObjectStore` for both SlateDB and blob writes — one set
+    /// of credentials, one connection pool, one place TLS options are set.
+    pub fn object_store(cfg: &StoreConfig) -> Result<Arc<dyn ObjectStore>, StoreError> {
+        let mut client = ClientOptions::default();
+        if cfg.tls_skip_verify {
+            client = client.with_allow_invalid_certificates(true);
+        }
+        let s3 = AmazonS3Builder::new()
+            .with_endpoint(&cfg.endpoint)
+            .with_bucket_name(&cfg.bucket)
+            .with_access_key_id(&cfg.access_key)
+            .with_secret_access_key(&cfg.secret_key)
+            .with_region(&cfg.region)
+            .with_virtual_hosted_style_request(!cfg.path_style)
+            .with_allow_http(cfg.endpoint.starts_with("http://"))
+            .with_client_options(client)
+            .build()
+            .map_err(|e| StoreError::Config(e.to_string()))?;
+        Ok(Arc::new(s3))
+    }
+
+    pub async fn open(
+        os: Arc<dyn ObjectStore>,
+        prefix: &str,
+        retention: RetentionConfig,
+    ) -> Result<Self, StoreError> {
+        let db_path = OsPath::from(join(prefix, "slatedb"));
+        let db = DbBuilder::new(db_path, os.clone()).build().await?;
+        Ok(Store {
+            db: Arc::new(db),
+            os,
+            prefix: prefix.to_string(),
+            retention,
+        })
+    }
+
+    pub async fn close(&self) -> Result<(), StoreError> {
+        self.db.flush().await?;
+        Ok(())
+    }
+
+    fn object_path(&self, sha256: &str) -> OsPath {
+        OsPath::from(join(&self.prefix, &format!("objects/{sha256}")))
+    }
+
+    /// Staging lives outside `objects/` so the sweep never has to reason about
+    /// half-written uploads at all.
+    fn staging_path(&self, id: &str) -> OsPath {
+        OsPath::from(join(&self.prefix, &format!("staging/{id}")))
+    }
+
+    fn objects_prefix(&self) -> OsPath {
+        OsPath::from(join(&self.prefix, "objects"))
+    }
+
+    // ------------------------------------------------------------ reads
+
+    async fn scan(&self, prefix: &str) -> Result<Vec<Build>, StoreError> {
+        let mut iter = self.db.scan_prefix(prefix.as_bytes(), ..).await?;
+        let mut out = Vec::new();
+        while let Some(kv) = iter.next().await? {
+            let key = String::from_utf8_lossy(&kv.key).to_string();
+            let build: Build =
+                serde_json::from_slice(&kv.value).map_err(|source| StoreError::Corrupt {
+                    key: key.clone(),
+                    source,
+                })?;
+            out.push(build);
+        }
+        // Newest first. Ordering is by version then seq, never by time.
+        out.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
+        Ok(out)
+    }
+
+    /// Every build matching a pin, newest first. Includes yanked builds so the
+    /// UI and `list` can show them; resolution filters them out.
+    pub async fn list_builds(&self, c: &Coords, pin: &Pin) -> Result<Vec<Build>, StoreError> {
+        self.scan(&keys::pin_prefix(c, pin)).await
+    }
+
+    pub async fn all_builds(&self) -> Result<Vec<Build>, StoreError> {
+        self.scan(keys::ART_PREFIX).await
+    }
+
+    /// Distinct artifact lines, for browsing.
+    pub async fn list_coords(&self) -> Result<Vec<(Coords, usize)>, StoreError> {
+        let mut counts: BTreeMap<Coords, usize> = BTreeMap::new();
+        for b in self.all_builds().await? {
+            *counts.entry(b.coords()).or_default() += 1;
+        }
+        Ok(counts.into_iter().collect())
+    }
+
+    /// Resolve a pin to a single build. Yanked builds are never selected.
+    pub async fn resolve(&self, c: &Coords, pin: &Pin) -> Result<Option<Build>, StoreError> {
+        let builds = self.list_builds(c, pin).await?;
+        Ok(crate::model::resolve(&builds, pin).cloned())
+    }
+
+    pub async fn get_build(
+        &self,
+        c: &Coords,
+        v: &Version,
+        seq: u64,
+    ) -> Result<Option<Build>, StoreError> {
+        let key = keys::build_key(c, v, seq);
+        match self.db.get(key.as_bytes()).await? {
+            None => Ok(None),
+            Some(raw) => {
+                let b = serde_json::from_slice(&raw)
+                    .map_err(|source| StoreError::Corrupt { key, source })?;
+                Ok(Some(b))
+            }
+        }
+    }
+
+    /// Stream a build's bytes.
+    pub async fn open_blob(
+        &self,
+        b: &Build,
+    ) -> Result<impl Stream<Item = object_store::Result<Bytes>> + use<>, StoreError> {
+        let path = self.object_path(&b.sha256);
+        let res = self.os.get(&path).await.map_err(|e| match e {
+            object_store::Error::NotFound { .. } => StoreError::MissingObject {
+                sha256: b.sha256.clone(),
+                build: b.full_id(),
+            },
+            other => StoreError::Object(other),
+        })?;
+        Ok(res.into_stream())
+    }
+
+    // ------------------------------------------------------------ push
+
+    /// Store a new build.
+    ///
+    /// The body is streamed to a staging object while being hashed, because the
+    /// content address is only known once the last byte has been seen. If the
+    /// hash turns out to be already present the staged copy is simply dropped.
+    pub async fn push<S, E>(
+        &self,
+        c: &Coords,
+        version: Version,
+        body: S,
+        uploaded_by: &str,
+    ) -> Result<PushOutcome, StoreError>
+    where
+        S: Stream<Item = Result<Bytes, E>>,
+        E: std::fmt::Display,
+    {
+        let staging_id = random_hex();
+        let staging = self.staging_path(&staging_id);
+        let upload = self.os.put_multipart(&staging).await?;
+        let mut writer = WriteMultipart::new(upload);
+
+        let mut sha = Sha256::new();
+        let mut md5 = Md5::new();
+        let mut size: u64 = 0;
+
+        futures::pin_mut!(body);
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|e| StoreError::Body(e.to_string()))?;
+            sha.update(&chunk);
+            md5.update(&chunk);
+            size += chunk.len() as u64;
+            writer.put(chunk);
+        }
+        writer.finish().await?;
+
+        let sha256 = hex::encode(sha.finalize());
+        let md5 = hex::encode(md5.finalize());
+        let final_path = self.object_path(&sha256);
+
+        // Dedup: identical rebuilds cost nothing.
+        let deduped = self.os.head(&final_path).await.is_ok();
+        if deduped {
+            self.os.delete(&staging).await?;
+        } else {
+            self.os.copy(&staging, &final_path).await?;
+            self.os.delete(&staging).await?;
+        }
+
+        // Allocate the sequence from a monotonic counter that delete and prune
+        // never touch, so a sequence number is never reused. Written before the
+        // row so a crash can only skip numbers, never repeat one.
+        let seq = self.next_seq(c, &version).await?;
+
+        let build = Build {
+            group: c.group.clone(),
+            name: c.name.clone(),
+            arch: c.arch.clone(),
+            version,
+            seq,
+            build_time_ms: crate::now_ms(),
+            size,
+            sha256,
+            md5,
+            protected: false,
+            yanked: false,
+            uploaded_by: uploaded_by.to_string(),
+        };
+        self.put_build(&build).await?;
+
+        let pruned = self
+            .prune_version(c, &version, self.retention.keep_per_version, false)
+            .await?
+            .into_iter()
+            .map(|b| b.full_id())
+            .collect();
+
+        Ok(PushOutcome {
+            build,
+            deduped,
+            pruned,
+        })
+    }
+
+    async fn next_seq(&self, c: &Coords, v: &Version) -> Result<u64, StoreError> {
+        let key = keys::seqmax_key(c, v);
+        let current = match self.db.get(key.as_bytes()).await? {
+            Some(raw) => String::from_utf8_lossy(&raw).parse::<u64>().unwrap_or(0),
+            None => 0,
+        };
+        let next = current + 1;
+        self.db.put(key.as_bytes(), next.to_string().as_bytes()).await?;
+        Ok(next)
+    }
+
+    async fn put_build(&self, b: &Build) -> Result<(), StoreError> {
+        let key = keys::build_key(&b.coords(), &b.version, b.seq);
+        let value = serde_json::to_vec(b).expect("Build serializes");
+        self.db.put(key.as_bytes(), &value).await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ flags
+
+    /// Yank or unyank. Yank is the verb for a bad build: deleting one cannot fix
+    /// a fleet, because the machines running it would be frozen by the
+    /// never-move-backward rule. A yanked build stays put and clients roll off it.
+    pub async fn set_yanked(
+        &self,
+        c: &Coords,
+        v: &Version,
+        seq: u64,
+        yanked: bool,
+    ) -> Result<Build, StoreError> {
+        self.mutate_flag(c, v, seq, |b| b.yanked = yanked).await
+    }
+
+    /// Protected builds are exempt from retention and do not count against N.
+    pub async fn set_protected(
+        &self,
+        c: &Coords,
+        v: &Version,
+        seq: u64,
+        protected: bool,
+    ) -> Result<Build, StoreError> {
+        self.mutate_flag(c, v, seq, |b| b.protected = protected)
+            .await
+    }
+
+    async fn mutate_flag(
+        &self,
+        c: &Coords,
+        v: &Version,
+        seq: u64,
+        f: impl FnOnce(&mut Build),
+    ) -> Result<Build, StoreError> {
+        let mut b = self
+            .get_build(c, v, seq)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("{v}.{seq}")))?;
+        f(&mut b);
+        self.put_build(&b).await?;
+        Ok(b)
+    }
+
+    // ------------------------------------------------------------ delete
+
+    pub async fn delete_build(
+        &self,
+        c: &Coords,
+        v: &Version,
+        seq: u64,
+    ) -> Result<Build, StoreError> {
+        let b = self
+            .get_build(c, v, seq)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("{v}.{seq}")))?;
+        self.db
+            .delete(keys::build_key(c, v, seq).as_bytes())
+            .await?;
+        Ok(b)
+    }
+
+    pub async fn delete_version(&self, c: &Coords, v: &Version) -> Result<Vec<Build>, StoreError> {
+        let builds = self.scan(&keys::version_prefix(c, v)).await?;
+        for b in &builds {
+            self.db
+                .delete(keys::build_key(c, v, b.seq).as_bytes())
+                .await?;
+        }
+        // The seqmax key is deliberately left in place: it is what stops a later
+        // push from reusing a sequence number that a client may still be pinned to.
+        Ok(builds)
+    }
+
+    // ------------------------------------------------------------ retention
+
+    /// Keep the newest `keep` non-protected builds of one version.
+    pub async fn prune_version(
+        &self,
+        c: &Coords,
+        v: &Version,
+        keep: usize,
+        dry_run: bool,
+    ) -> Result<Vec<Build>, StoreError> {
+        let builds = self.scan(&keys::version_prefix(c, v)).await?; // newest first
+        let doomed: Vec<Build> = builds
+            .into_iter()
+            .filter(|b| !b.protected)
+            .skip(keep)
+            .collect();
+        if !dry_run {
+            for b in &doomed {
+                self.db
+                    .delete(keys::build_key(c, v, b.seq).as_bytes())
+                    .await?;
+            }
+        }
+        Ok(doomed)
+    }
+
+    /// Apply retention across the whole store.
+    pub async fn prune_all(&self, keep: usize, dry_run: bool) -> Result<Vec<Build>, StoreError> {
+        let mut groups: BTreeMap<(Coords, Version), ()> = BTreeMap::new();
+        for b in self.all_builds().await? {
+            groups.insert((b.coords(), b.version), ());
+        }
+        let mut doomed = Vec::new();
+        for (c, v) in groups.into_keys() {
+            doomed.extend(self.prune_version(&c, &v, keep, dry_run).await?);
+        }
+        Ok(doomed)
+    }
+
+    /// Delete objects no metadata row references.
+    ///
+    /// The grace period is load-bearing rather than a nicety: an upload writes
+    /// its blob before committing its row, and axum serves requests
+    /// concurrently, so without it a prune landing mid-upload would delete a
+    /// blob that is about to be referenced. No in-flight upload outlives an hour.
+    pub async fn sweep(&self, grace_secs: u64, dry_run: bool) -> Result<SweepReport, StoreError> {
+        let live: HashSet<String> = self
+            .all_builds()
+            .await?
+            .into_iter()
+            .map(|b| b.sha256)
+            .collect();
+
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(grace_secs as i64);
+        let mut report = SweepReport::default();
+        let mut listing = self.os.list(Some(&self.objects_prefix()));
+        while let Some(meta) = listing.next().await {
+            let meta = meta?;
+            let Some(sha) = meta.location.filename() else {
+                continue;
+            };
+            if live.contains(sha) {
+                continue;
+            }
+            if meta.last_modified > cutoff {
+                report.skipped_young += 1;
+                continue;
+            }
+            if !dry_run {
+                self.os.delete(&meta.location).await?;
+            }
+            report.deleted.push(sha.to_string());
+        }
+        Ok(report)
+    }
+
+    /// Report inconsistencies without deleting anything.
+    pub async fn fsck(&self) -> Result<FsckReport, StoreError> {
+        let builds = self.all_builds().await?;
+        let live: HashSet<String> = builds.iter().map(|b| b.sha256.clone()).collect();
+
+        let mut present = HashSet::new();
+        let mut listing = self.os.list(Some(&self.objects_prefix()));
+        while let Some(meta) = listing.next().await {
+            if let Some(f) = meta?.location.filename() {
+                present.insert(f.to_string());
+            }
+        }
+
+        let mut report = FsckReport {
+            rows: builds.len(),
+            objects: present.len(),
+            ..Default::default()
+        };
+        for b in &builds {
+            if !present.contains(&b.sha256) {
+                report.missing_objects.push(format!(
+                    "{}/{}/{} {} -> {}",
+                    b.group,
+                    b.name,
+                    b.arch,
+                    b.full_id(),
+                    b.sha256
+                ));
+            }
+        }
+        report.orphan_objects = present.difference(&live).cloned().collect();
+        report.orphan_objects.sort();
+        Ok(report)
+    }
+
+    /// Write a blob directly. Used by tests to plant objects.
+    pub async fn put_object_raw(&self, sha256: &str, bytes: Bytes) -> Result<(), StoreError> {
+        self.os
+            .put(&self.object_path(sha256), PutPayload::from(bytes))
+            .await?;
+        Ok(())
+    }
+}
+
+fn random_hex() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}

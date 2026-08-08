@@ -3,9 +3,13 @@
 //! Metadata lives in SlateDB; blobs live as content-addressed objects in the
 //! same bucket. See `docs/superpowers/specs` for the design.
 
+pub mod api;
+pub mod auth;
+pub mod client;
 pub mod config;
 pub mod keys;
 pub mod store;
+pub mod ui;
 pub mod model;
 
 use chrono::{TimeZone, Utc};

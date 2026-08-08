@@ -515,5 +515,10 @@ impl Store {
 }
 
 fn random_hex() -> String {
+    random_suffix()
+}
+
+/// Random hex suffix, used for staging object names and client temp files.
+pub fn random_suffix() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }

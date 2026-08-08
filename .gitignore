@@ -1,2 +1,7 @@
 .claude/
 target/
+
+# Local configs hold credentials — never commit
+binstore.toml
+*.local.toml
+client.conf

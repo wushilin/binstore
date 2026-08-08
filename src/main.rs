@@ -494,12 +494,19 @@ async fn update(
         Err(e) => return Ok(report(e)),
     };
 
+    // Purely local: if the pin no longer selects what is installed, the pin was
+    // edited, and the resulting move is intentional rather than accidental.
+    let matches_pin = sidecar.pin.matches(&sidecar.version, sidecar.build);
+
     let decision = match client::decide(
-        &sidecar.version,
-        sidecar.build,
-        &sidecar.sha256,
+        client::LocalState {
+            version: &sidecar.version,
+            seq: sidecar.build,
+            sha256: &sidecar.sha256,
+            still_valid: local_still_valid,
+            matches_pin,
+        },
         &target,
-        local_still_valid,
     ) {
         Ok(d) => d,
         Err(e) => return Ok(report(e)),
@@ -522,13 +529,29 @@ async fn update(
                 binstore::fmt_time(target.build_time_ms)
             );
         }
+        UpdateOutcome::Repinned { from, to } => {
+            if let Err(e) = client.install(&target, path).await {
+                return Ok(report(e));
+            }
+            Sidecar::from_build(&target, sidecar.pin.clone(), endpoint_of(config))
+                .write(&meta_path)?;
+            println!(
+                "pin {} no longer covers {from}; moved to {to}",
+                if sidecar.pin.is_empty() {
+                    "<any>".to_string()
+                } else {
+                    sidecar.pin.to_string()
+                }
+            );
+        }
         UpdateOutcome::RolledBack { from, to } => {
             if let Err(e) = client.install(&target, path).await {
                 return Ok(report(e));
             }
             Sidecar::from_build(&target, sidecar.pin.clone(), endpoint_of(config))
                 .write(&meta_path)?;
-            eprintln!("build {from} was yanked, rolling back to {to}");
+            // Yanked is the common cause, but an outright delete lands here too.
+            eprintln!("build {from} is no longer available, rolling back to {to}");
         }
     }
     Ok(ExitCode::from(decision.exit_code() as u8))

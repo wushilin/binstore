@@ -1,10 +1,11 @@
 //! HTTP client and the local install logic.
 //!
 //! The update algorithm here is the reason the tool exists, so it is worth
-//! stating plainly: move forward normally, refuse to move backward, and make
-//! exactly one exception — when the build in use has been yanked or removed.
-//! Without that exception, deleting a bad build would freeze precisely the
-//! machines running it.
+//! stating plainly: move forward normally, and refuse to move backward except
+//! in the two cases where backward is what the operator actually meant —
+//! the build in use has been yanked or removed, or the pin was edited so that
+//! it no longer covers what is installed. Without the first exception, deleting
+//! a bad build would freeze precisely the machines running it.
 
 use crate::config::Sidecar;
 use crate::model::{Build, Coords, Pin, Version};
@@ -34,7 +35,7 @@ pub enum ClientError {
     Unresolved(String),
     #[error("{0}")]
     Local(String),
-    #[error("refusing to move backward: server has {server}, local is {local}. Newer builds were deleted; use --build to move deliberately.")]
+    #[error("refusing to move backward: the pin resolves to {server} but {local} is installed and still valid. Use --build or --previous to move deliberately.")]
     RefusedBackward { server: String, local: String },
 }
 
@@ -309,36 +310,66 @@ pub enum UpdateOutcome {
     AlreadyCurrent { id: String },
     Updated { from: String, to: String },
     RolledBack { from: String, to: String },
+    /// The pin no longer covers what is installed, so the operator changed it
+    /// deliberately. Honouring a pin is the whole point of having one.
+    Repinned { from: String, to: String },
 }
 
 impl UpdateOutcome {
     pub fn exit_code(&self) -> i32 {
         match self {
             UpdateOutcome::AlreadyCurrent { .. } => exit::CURRENT,
-            UpdateOutcome::Updated { .. } => exit::UPDATED,
+            // A re-pin is an ordinary move as far as a deploy script is
+            // concerned: the binary changed, so restart the service.
+            UpdateOutcome::Updated { .. } | UpdateOutcome::Repinned { .. } => exit::UPDATED,
             UpdateOutcome::RolledBack { .. } => exit::ROLLED_BACK,
         }
     }
 }
 
+/// What the caller knows about the build currently installed.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalState<'a> {
+    pub version: &'a Version,
+    pub seq: u64,
+    pub sha256: &'a str,
+    /// Does this build still exist on the server and remain unyanked? This is
+    /// the question that separates a legitimate rollback from a downgrade.
+    pub still_valid: bool,
+    /// Does the current pin still select this build? When it does not, the pin
+    /// was edited, and the move is intentional rather than accidental.
+    pub matches_pin: bool,
+}
+
 /// Decide what an update should do. Pure, so the interesting rules are testable
 /// without a server.
 ///
-/// `local_still_valid` answers "does the build we are running still exist and
-/// remain unyanked?" — the single question that distinguishes a legitimate
-/// rollback from a downgrade we must refuse.
+/// Ordering of the rules matters:
+///
+/// 1. Same bytes — nothing to do.
+/// 2. Pin no longer covers what is installed — the operator re-pinned; move.
+/// 3. Target is newer — ordinary forward update.
+/// 4. Installed build is yanked or gone — roll back, even though it is backward.
+///    This is the case the design exists for: deleting or yanking a bad build
+///    must not freeze the machines running it.
+/// 5. Otherwise refuse. With a valid, pin-matching local build the server can
+///    only offer something older if something is wrong, so stopping is right.
 pub fn decide(
-    local_version: &Version,
-    local_seq: u64,
-    local_sha: &str,
+    local: LocalState<'_>,
     target: &Build,
-    local_still_valid: bool,
 ) -> std::result::Result<UpdateOutcome, ClientError> {
-    let local_id = format!("{local_version}.{local_seq}");
+    let local_id = format!("{}.{}", local.version, local.seq);
     let target_id = target.full_id();
 
-    if target.sha256 == local_sha {
+    if target.sha256 == local.sha256 {
         return Ok(UpdateOutcome::AlreadyCurrent { id: local_id });
+    }
+
+    if !local.matches_pin {
+        return Ok(UpdateOutcome::Repinned {
+            from: local_id,
+            to: target_id,
+        });
     }
 
     let forward = (
@@ -347,10 +378,10 @@ pub fn decide(
         target.version.patch,
         target.seq,
     ) > (
-        local_version.major,
-        local_version.minor,
-        local_version.patch,
-        local_seq,
+        local.version.major,
+        local.version.minor,
+        local.version.patch,
+        local.seq,
     );
 
     if forward {
@@ -360,16 +391,13 @@ pub fn decide(
         });
     }
 
-    if local_still_valid {
-        // Newer builds were deleted but ours is fine. Downgrading silently would
-        // be worse than stopping.
+    if local.still_valid {
         return Err(ClientError::RefusedBackward {
             server: target_id,
             local: local_id,
         });
     }
 
-    // Ours was yanked or pruned: this is the case the whole design exists for.
     Ok(UpdateOutcome::RolledBack {
         from: local_id,
         to: target_id,
@@ -407,25 +435,41 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// A healthy machine: build still exists, pin still covers it.
+    fn local<'a>(version: &'a Version, seq: u64, sha: &'a str) -> LocalState<'a> {
+        LocalState {
+            version,
+            seq,
+            sha256: sha,
+            still_valid: true,
+            matches_pin: true,
+        }
+    }
+
     #[test]
     fn identical_checksum_is_already_current() {
         let t = build("5.0.1", 130, "same");
-        let got = decide(&v("5.0.1"), 130, "same", &t, true).unwrap();
-        assert_eq!(got, UpdateOutcome::AlreadyCurrent { id: "5.0.1.130".into() });
+        let got = decide(local(&v("5.0.1"), 130, "same"), &t).unwrap();
+        assert_eq!(
+            got,
+            UpdateOutcome::AlreadyCurrent {
+                id: "5.0.1.130".into()
+            }
+        );
         assert_eq!(got.exit_code(), exit::CURRENT);
     }
 
     #[test]
     fn newer_build_moves_forward() {
         let t = build("5.0.1", 131, "new");
-        let got = decide(&v("5.0.1"), 130, "old", &t, true).unwrap();
+        let got = decide(local(&v("5.0.1"), 130, "old"), &t).unwrap();
         assert_eq!(got.exit_code(), exit::UPDATED);
     }
 
     #[test]
     fn newer_version_moves_forward() {
         let t = build("5.0.2", 1, "new");
-        let got = decide(&v("5.0.1"), 999, "old", &t, true).unwrap();
+        let got = decide(local(&v("5.0.1"), 999, "old"), &t).unwrap();
         assert_eq!(got.exit_code(), exit::UPDATED);
     }
 
@@ -433,7 +477,10 @@ mod tests {
     #[test]
     fn yanked_local_build_rolls_backward() {
         let t = build("5.0.1", 129, "good");
-        let got = decide(&v("5.0.1"), 130, "bad", &t, false).unwrap();
+        let ver = v("5.0.1");
+        let mut l = local(&ver, 130, "bad");
+        l.still_valid = false;
+        let got = decide(l, &t).unwrap();
         assert_eq!(
             got,
             UpdateOutcome::RolledBack {
@@ -445,24 +492,60 @@ mod tests {
     }
 
     #[test]
-    fn healthy_local_build_refuses_to_move_backward() {
-        let t = build("5.0.1", 129, "older");
-        let err = decide(&v("5.0.1"), 130, "current", &t, true).unwrap_err();
-        assert_eq!(err.exit_code(), exit::REFUSED_BACKWARD);
-    }
-
-    #[test]
     fn rollback_can_cross_versions() {
         let t = build("5.0.1", 200, "good");
-        let got = decide(&v("5.1.0"), 1, "bad", &t, false).unwrap();
-        assert_eq!(got.exit_code(), exit::ROLLED_BACK);
+        let ver = v("5.1.0");
+        let mut l = local(&ver, 1, "bad");
+        l.still_valid = false;
+        assert_eq!(decide(l, &t).unwrap().exit_code(), exit::ROLLED_BACK);
     }
 
     #[test]
     fn already_current_wins_even_when_local_is_yanked() {
         // If the bytes match there is nothing to do, whatever the flags say.
         let t = build("5.0.1", 129, "same");
-        let got = decide(&v("5.0.1"), 130, "same", &t, false).unwrap();
-        assert_eq!(got.exit_code(), exit::CURRENT);
+        let ver = v("5.0.1");
+        let mut l = local(&ver, 130, "same");
+        l.still_valid = false;
+        assert_eq!(decide(l, &t).unwrap().exit_code(), exit::CURRENT);
+    }
+
+    /// Editing the pin downward is a deliberate act, so it is honoured rather
+    /// than refused. A prune or delete can never produce this state: if the
+    /// installed build still exists and the pin still covers it, it is itself a
+    /// resolution candidate, so the server cannot offer anything older.
+    #[test]
+    fn repinning_downward_is_honoured() {
+        let t = build("5.0.1", 4, "older-line");
+        let ver = v("5.0.2");
+        let mut l = local(&ver, 1, "current");
+        l.matches_pin = false;
+        let got = decide(l, &t).unwrap();
+        assert_eq!(
+            got,
+            UpdateOutcome::Repinned {
+                from: "5.0.2.1".into(),
+                to: "5.0.1.4".into()
+            }
+        );
+        assert_eq!(got.exit_code(), exit::UPDATED);
+    }
+
+    #[test]
+    fn repinning_upward_is_also_honoured() {
+        let t = build("6.0.0", 1, "new-line");
+        let ver = v("5.0.2");
+        let mut l = local(&ver, 1, "current");
+        l.matches_pin = false;
+        assert_eq!(decide(l, &t).unwrap().exit_code(), exit::UPDATED);
+    }
+
+    /// The remaining backward case is a genuine "should not happen", so it stops
+    /// rather than downgrading silently.
+    #[test]
+    fn valid_pin_matching_local_refuses_to_move_backward() {
+        let t = build("5.0.1", 129, "older");
+        let err = decide(local(&v("5.0.1"), 130, "current"), &t).unwrap_err();
+        assert_eq!(err.exit_code(), exit::REFUSED_BACKWARD);
     }
 }

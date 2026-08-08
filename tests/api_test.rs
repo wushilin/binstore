@@ -1,0 +1,473 @@
+//! HTTP-level integration tests: a real axum server over a local-filesystem
+//! object store, driven with a real HTTP client.
+//!
+//! These cover the parts that only exist at the boundary — auth, CSRF, status
+//! codes, the `format=env` rendering the shell client depends on — which the
+//! storage tests cannot reach.
+
+use binstore::api::{self, AppState};
+use binstore::auth::AuthContext;
+use binstore::config::{AuthConfig, RetentionConfig};
+use binstore::store::Store;
+use object_store::local::LocalFileSystem;
+use object_store::ObjectStore;
+use std::sync::Arc;
+
+const ADMIN_PASS: &str = "admin-test-pw";
+const READ_TOKEN: &str = "read-token-xyz";
+
+struct Server {
+    base: String,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+async fn server() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let os: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    let store = Store::open(os, "localtest", RetentionConfig::default())
+        .await
+        .unwrap();
+
+    let auth = AuthConfig {
+        read_token: READ_TOKEN.into(),
+        admin_user: "admin".into(),
+        admin_password_hash: binstore::auth::hash_password(ADMIN_PASS).unwrap(),
+    };
+    let state = AppState {
+        store: Arc::new(store),
+        auth: Arc::new(AuthContext::new(auth)),
+    };
+    let app = api::router(state.clone()).merge(binstore::ui::router(state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    Server {
+        base: format!("http://{addr}"),
+        // No redirect following: several assertions are about the redirect itself.
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .cookie_store(true)
+            .build()
+            .unwrap(),
+        _dir: dir,
+    }
+}
+
+impl Server {
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base, path)
+    }
+
+    fn reader(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, self.url(path))
+            .bearer_auth(READ_TOKEN)
+    }
+
+    fn admin(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, self.url(path))
+            .basic_auth("admin", Some(ADMIN_PASS))
+    }
+
+    async fn push(&self, version: &str, body: &'static str) -> serde_json::Value {
+        let resp = self
+            .admin(
+                reqwest::Method::POST,
+                &format!("/api/v1/artifacts/tools/tlsproxy/amd64/{version}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
+        resp.json().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_requests_are_rejected() {
+    let s = server().await;
+    let resp = s
+        .http
+        .get(s.url("/api/v1/artifacts"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert!(
+        resp.headers().contains_key("www-authenticate"),
+        "a 401 should tell the client how to authenticate"
+    );
+}
+
+#[tokio::test]
+async fn read_token_can_read_but_not_write() {
+    let s = server().await;
+    s.push("5.0.1", "bytes").await;
+
+    let ok = s
+        .reader(reqwest::Method::GET, "/api/v1/artifacts")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+
+    // Machines get exactly one capability: download.
+    let denied = s
+        .reader(
+            reqwest::Method::POST,
+            "/api/v1/artifacts/tools/tlsproxy/amd64/5.0.2",
+        )
+        .body("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+}
+
+#[tokio::test]
+async fn bad_admin_password_is_rejected() {
+    let s = server().await;
+    let resp = s
+        .http
+        .post(s.url("/api/v1/artifacts/tools/tlsproxy/amd64/5.0.1"))
+        .basic_auth("admin", Some("wrong"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn version_validation_happens_at_upload() {
+    let s = server().await;
+    for bad in ["1.0.0-rc1", "5.0", "v1.2.3", "5.0.1.2"] {
+        let resp = s
+            .admin(
+                reqwest::Method::POST,
+                &format!("/api/v1/artifacts/tools/tlsproxy/amd64/{bad}"),
+            )
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad} should be rejected at push time");
+    }
+}
+
+#[tokio::test]
+async fn invalid_identifiers_are_rejected() {
+    let s = server().await;
+    // %20 decodes to a space, which is not a legal identifier character.
+    let resp = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/bad%20name/amd64/builds",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn resolve_renders_env_format_for_shell_clients() {
+    let s = server().await;
+    s.push("5.0.1", "hello").await;
+
+    let body = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/resolve/tools/tlsproxy/amd64?pin=5.0.1&format=env",
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // Must be sourceable: bare key=value, one per line.
+    let mut seen = std::collections::BTreeMap::new();
+    for line in body.lines() {
+        let (k, v) = line.split_once('=').expect("every line is key=value");
+        assert!(!k.contains(' '), "key {k:?} has a space");
+        seen.insert(k.to_string(), v.to_string());
+    }
+    assert_eq!(seen.get("version").unwrap(), "5.0.1");
+    assert_eq!(seen.get("build").unwrap(), "1");
+    assert_eq!(
+        seen.get("sha256").unwrap(),
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+}
+
+#[tokio::test]
+async fn unresolvable_pin_returns_404_with_a_readable_message() {
+    let s = server().await;
+    s.push("5.0.1", "x").await;
+    let resp = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/resolve/tools/tlsproxy/amd64?pin=9.9.9",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let msg = body["error"].as_str().unwrap();
+    // Regression: this used to leak Rust's Debug formatting as `Pin([9, 9, 9])`.
+    assert!(msg.contains("9.9.9"), "message should show the pin: {msg}");
+    assert!(!msg.contains("Pin("), "message leaks debug formatting: {msg}");
+}
+
+#[tokio::test]
+async fn download_carries_provenance_headers_and_exact_bytes() {
+    let s = server().await;
+    s.push("5.0.1", "payload").await;
+
+    let resp = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/download/tools/tlsproxy/amd64?pin=5.0.1",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let headers = resp.headers().clone();
+    assert_eq!(headers["x-binstore-version"], "5.0.1");
+    assert_eq!(headers["x-binstore-build"], "1");
+    assert_eq!(headers["content-length"], "7");
+    let sha = headers["x-binstore-sha256"].to_str().unwrap().to_string();
+
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(&body[..], b"payload");
+    use sha2::{Digest, Sha256};
+    assert_eq!(hex::encode(Sha256::digest(&body)), sha);
+}
+
+#[tokio::test]
+async fn yanked_builds_disappear_from_resolution_but_remain_listed() {
+    let s = server().await;
+    s.push("5.0.1", "good").await;
+    s.push("5.0.1", "bad").await;
+
+    s.admin(
+        reqwest::Method::POST,
+        "/api/v1/artifacts/tools/tlsproxy/amd64/5.0.1/2/yank",
+    )
+    .json(&serde_json::json!({"value": true}))
+    .send()
+    .await
+    .unwrap();
+
+    let resolved: serde_json::Value = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/resolve/tools/tlsproxy/amd64?pin=5.0.1",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved["seq"], 1, "resolution must skip the yanked build");
+
+    // Still visible, so an operator can see and undo it.
+    let listed: Vec<serde_json::Value> = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/amd64/builds?pin=5.0.1",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+
+    // An exact pin to the yanked build has no fallback.
+    let exact = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/resolve/tools/tlsproxy/amd64?pin=5.0.1.2",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exact.status(), 404);
+}
+
+#[tokio::test]
+async fn identical_push_reports_dedup() {
+    let s = server().await;
+    let first = s.push("5.0.1", "same bytes").await;
+    let second = s.push("5.0.1", "same bytes").await;
+    assert_eq!(first["deduped"], false);
+    assert_eq!(second["deduped"], true);
+    assert_ne!(first["build"]["seq"], second["build"]["seq"]);
+}
+
+#[tokio::test]
+async fn client_script_is_served_and_requires_auth() {
+    let s = server().await;
+    let anon = s.http.get(s.url("/client.sh")).send().await.unwrap();
+    assert_eq!(anon.status(), 401);
+
+    let body = s
+        .reader(reqwest::Method::GET, "/client.sh")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.starts_with("#!/bin/sh"));
+    assert!(body.contains("binstore reference shell client"));
+}
+
+// ---------------------------------------------------------------- UI
+
+#[tokio::test]
+async fn ui_requires_a_session_and_enforces_csrf() {
+    let s = server().await;
+    s.push("5.0.1", "x").await;
+
+    // Anonymous browsing bounces to the login page.
+    let anon = s.http.get(s.url("/")).send().await.unwrap();
+    assert_eq!(anon.status(), 303);
+    assert_eq!(anon.headers()["location"], "/login");
+
+    // Wrong password does not create a session.
+    let bad = s
+        .http
+        .post(s.url("/ui/login"))
+        .form(&[("username", "admin"), ("password", "nope")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401);
+
+    let ok = s
+        .http
+        .post(s.url("/ui/login"))
+        .form(&[("username", "admin"), ("password", ADMIN_PASS)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 303);
+
+    let page = s.http.get(s.url("/")).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("tlsproxy"));
+    let csrf = page
+        .split(r#"name="csrf" value=""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("index carries a csrf token")
+        .to_string();
+    assert!(!csrf.is_empty());
+
+    // A mutating post with the wrong token is refused even with a valid session.
+    let forged = s
+        .http
+        .post(s.url("/ui/yank"))
+        .form(&[
+            ("group", "tools"),
+            ("name", "tlsproxy"),
+            ("arch", "amd64"),
+            ("version", "5.0.1"),
+            ("seq", "1"),
+            ("value", "true"),
+            ("csrf", "forged"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 403);
+
+    // The same request with the real token succeeds.
+    let honest = s
+        .http
+        .post(s.url("/ui/yank"))
+        .form(&[
+            ("group", "tools"),
+            ("name", "tlsproxy"),
+            ("arch", "amd64"),
+            ("version", "5.0.1"),
+            ("seq", "1"),
+            ("value", "true"),
+            ("csrf", csrf.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(honest.status(), 303);
+
+    let resolved = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/resolve/tools/tlsproxy/amd64?pin=5.0.1",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolved.status(), 404, "the only build is now yanked");
+}
+
+#[tokio::test]
+async fn builds_page_leads_with_build_time_and_trails_with_seq() {
+    let s = server().await;
+    s.push("5.0.1", "x").await;
+    s.http
+        .post(s.url("/ui/login"))
+        .form(&[("username", "admin"), ("password", ADMIN_PASS)])
+        .send()
+        .await
+        .unwrap();
+
+    let page = s
+        .http
+        .get(s.url("/a/tools/tlsproxy/amd64/5.0.1"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // Note `<thead>` also starts with `<th`, so it has to be skipped explicitly.
+    let headers: Vec<&str> = page
+        .match_indices("<th")
+        .filter(|(i, _)| !page[*i..].starts_with("<thead"))
+        .filter_map(|(i, _)| {
+            let rest = &page[i..];
+            let start = rest.find('>')? + 1;
+            let end = rest.find("</th>")?;
+            Some(rest[start..end].trim())
+        })
+        .collect();
+    assert!(!headers.is_empty(), "the builds table should have headers");
+    assert_eq!(
+        headers.first(),
+        Some(&"Build time"),
+        "build time is what operators reason about, so it leads"
+    );
+    assert_eq!(
+        headers.last(),
+        Some(&"Seq"),
+        "the sequence is machine-facing and trails"
+    );
+    // Builds are immutable: there must be no edit affordance.
+    assert!(!page.to_lowercase().contains(">edit<"));
+}

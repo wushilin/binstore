@@ -315,14 +315,29 @@ source=https://binstore.internal:8080
 
 ### 9.3 Update algorithm
 
-1. Resolve the pin server-side.
-2. If the local build is yanked, target the newest non-yanked build, **allowing backward movement**,
-   and report it.
-3. Otherwise, move only forward; a lower resolved sequence means a prune or delete happened, so
-   refuse and report rather than downgrade silently.
-4. If SHA-256 matches what is on disk, exit 0 without downloading.
-5. Download to a temp file **in the destination directory**, verify SHA-256, `fsync`, preserve the
-   executable bit, then `rename()` over the target.
+Rule order matters:
+
+1. Resolve the pin server-side. If it resolves to nothing, stop (exit 20) and leave the binary alone.
+2. If SHA-256 matches what is on disk, exit 0 without downloading.
+3. **If the pin no longer covers the installed build**, the operator edited the pin, so honour it and
+   move in whichever direction it points (exit 10). Honouring a pin is the point of having one.
+4. If the target is newer, move forward (exit 10).
+5. If the installed build has been yanked or removed, **move backward** to the newest non-yanked
+   build (exit 11) and say so loudly.
+6. Otherwise refuse (exit 21) rather than downgrade silently.
+
+Step 6 is a genuine safety net rather than a common path, and it is worth being precise about why.
+If the installed build still exists, is unyanked, and still matches the pin, then it is itself a
+resolution candidate — so the server *cannot* offer anything older. Pruning and deletion therefore
+never reach step 6: they either leave the installed build alone (step 2), remove something newer
+(step 4 is unaffected), or remove the installed build itself (step 5). What actually reaches step 6
+is a state that should not arise, which is exactly what a safety net is for.
+
+Downloads use the **exact build coordinates** rather than re-resolving the pin, so a push landing
+between resolution and download cannot deliver bytes that differ from the verified checksum.
+
+Installation writes to a temp file **in the destination directory**, verifies SHA-256 and length,
+`fsync`s, sets the mode, then `rename()`s over the target.
 
 `rename()` is atomic and safe against a running executable — Linux keeps the running inode alive, so
 the file is replaced now and the service restarts whenever convenient. Verify-then-rename means a
@@ -333,9 +348,10 @@ truncated or corrupted download can never leave a broken executable in place.
 | Code | Meaning |
 |---|---|
 | 0 | already current |
-| 10 | updated |
-| 11 | rolled back — current build was yanked |
-| 20 | pin resolves to nothing, or pinned build no longer exists |
+| 10 | updated (including a deliberate re-pin in either direction) |
+| 11 | rolled back — the installed build was yanked or removed |
+| 20 | pin resolves to nothing, or a pinned build no longer exists |
+| 21 | refusing to move backward — see step 6 above |
 | 30 | network or server error |
 | 40 | auth error |
 | 50 | local error (checksum mismatch, disk, permissions) |
@@ -346,7 +362,7 @@ Composable without the tool knowing anything about service management:
 binstore update /usr/local/bin/tlsproxy
 case $? in
   0)     ;;                                    # nothing to do
-  10|11) systemctl restart tlsproxy ;;
+  10|11) systemctl restart tlsproxy ;;         # binary changed, either direction
   *)     echo "binstore update failed" >&2; exit 1 ;;
 esac
 ```

@@ -193,10 +193,14 @@ async fn resolve(
     let build = st.store.resolve(&c, &pin).await?.ok_or_else(|| {
         // Never substitute a different build: a pin that quietly moves is worse
         // than a pin that breaks.
+        let shown = if pin.is_empty() {
+            "<any>".to_string()
+        } else {
+            pin.to_string()
+        };
         ApiError(
             StatusCode::NOT_FOUND,
-            format!("pin {pin:?} resolves to no build (it may have been yanked or pruned)")
-                .replace('"', ""),
+            format!("pin {shown} resolves to no build (it may have been yanked or pruned)"),
         )
     })?;
 
@@ -274,7 +278,9 @@ async fn download_exact(
     stream_build(&st, build).await
 }
 
-async fn client_script() -> Response {
+/// Read-token protected like every other read: a bootstrapping machine needs
+/// that token anyway, so leaving this open would buy nothing.
+async fn client_script(_: ReadAccess) -> Response {
     (
         [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
         include_str!("../assets/client.sh"),

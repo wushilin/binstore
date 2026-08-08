@@ -207,15 +207,42 @@ impl Store {
         &self,
         b: &Build,
     ) -> Result<impl Stream<Item = object_store::Result<Bytes>> + use<>, StoreError> {
+        Ok(self.open_blob_range(b, None).await?.1)
+    }
+
+    /// Stream all or part of a build's bytes.
+    ///
+    /// A byte range is passed straight through to the object store rather than
+    /// being fetched whole and sliced, so an HTTP range request costs only the
+    /// bytes asked for — which is the point of supporting it.
+    ///
+    /// Returns the range actually served, which the caller needs for
+    /// `Content-Range`: the store may return less than requested.
+    pub async fn open_blob_range(
+        &self,
+        b: &Build,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<
+        (
+            std::ops::Range<u64>,
+            impl Stream<Item = object_store::Result<Bytes>> + use<>,
+        ),
+        StoreError,
+    > {
         let path = self.object_path(&b.sha256);
-        let res = self.os.get(&path).await.map_err(|e| match e {
+        let opts = object_store::GetOptions {
+            range: range.map(object_store::GetRange::Bounded),
+            ..Default::default()
+        };
+        let res = self.os.get_opts(&path, opts).await.map_err(|e| match e {
             object_store::Error::NotFound { .. } => StoreError::MissingObject {
                 sha256: b.sha256.clone(),
                 build: b.full_id(),
             },
             other => StoreError::Object(other),
         })?;
-        Ok(res.into_stream())
+        let served = res.range.clone();
+        Ok((served, res.into_stream()))
     }
 
     // ------------------------------------------------------------ push

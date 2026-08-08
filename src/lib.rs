@@ -11,6 +11,7 @@ pub mod keys;
 pub mod store;
 pub mod ui;
 pub mod model;
+pub mod range;
 
 use chrono::{TimeZone, Utc};
 

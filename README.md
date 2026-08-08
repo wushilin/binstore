@@ -129,6 +129,43 @@ esac
 | 40 | auth error |
 | 50 | local error (checksum mismatch, disk, permissions) |
 
+### Fetching over plain HTTP
+
+The read endpoints are shaped for `curl`. The third path segment is a **pin** when it is numeric and
+dotted, and an **arch** otherwise — versions are always numeric and arch names never are, so the two
+cannot collide.
+
+```sh
+T="Authorization: Bearer $read_token"
+B=https://binstore.internal:8080/api/v1/artifacts/tools/tlsproxy
+
+curl -H "$T" $B/2          # JSON: every build of 2.x.y, newest first
+curl -H "$T" $B/2.0        # JSON: every build of 2.0.y
+curl -H "$T" $B/2.0.1      # JSON: every build of exactly 2.0.1
+curl -H "$T" $B/amd64      # JSON: every build for that arch
+
+curl -OJ -H "$T" $B/2.0.1/latest      # the binary, saved as `tlsproxy`
+curl -OJ -H "$T" $B/latest            # newest build of any version
+```
+
+`/latest` never serves a yanked build. Ordering is **numeric, not lexicographic** — `5.0.10` outranks
+`5.0.9`, which text sorting gets backwards.
+
+If an artifact exists for more than one arch, `/latest` returns `400` listing them rather than
+guessing; add `?arch=amd64`. Downloads set `Content-Disposition` to the artifact name, so `curl -OJ`
+lands on the right filename.
+
+**Range requests are supported** on every download endpoint, passed straight through to the object
+store so a partial fetch costs only the bytes requested:
+
+```sh
+curl -H "$T" -H 'Range: bytes=0-1023' $B/2.0.1/latest    # 206 + Content-Range
+curl -C - -OJ -H "$T" $B/2.0.1/latest                    # resume an interrupted download
+```
+
+Blobs are immutable and content-addressed, so a resumed download can never stitch together bytes from
+two different builds. Multi-range requests are declined and served whole, as RFC 9110 permits.
+
 ### No Rust on the box?
 
 `curl -H "Authorization: Bearer $read_token" https://binstore.internal:8080/client.sh` is a complete

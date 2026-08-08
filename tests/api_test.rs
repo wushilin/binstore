@@ -255,6 +255,286 @@ async fn download_carries_provenance_headers_and_exact_bytes() {
     assert_eq!(hex::encode(Sha256::digest(&body)), sha);
 }
 
+// ------------------------------------------------- arch-less selector routes
+
+#[tokio::test]
+async fn selector_route_narrows_by_pin_and_orders_numerically() {
+    let s = server().await;
+    s.push("5.0.9", "a").await;
+    s.push("5.0.10", "b").await; // must outrank 5.0.9 despite sorting lower as text
+    s.push("5.1.0", "c").await;
+    s.push("6.0.0", "d").await;
+
+    let srv = &s;
+    let ids = |path: &'static str| async move {
+        let builds: Vec<serde_json::Value> = srv
+            .reader(reqwest::Method::GET, path)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        builds
+            .iter()
+            .map(|b| format!("{}.{}", b["version"].as_str().unwrap(), b["seq"]))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        ids("/api/v1/artifacts/tools/tlsproxy/5").await,
+        vec!["5.1.0.1", "5.0.10.1", "5.0.9.1"],
+        "5.0.10 must sort above 5.0.9 — lexicographic order would invert these"
+    );
+    assert_eq!(ids("/api/v1/artifacts/tools/tlsproxy/5.0").await, vec!["5.0.10.1", "5.0.9.1"]);
+    assert_eq!(ids("/api/v1/artifacts/tools/tlsproxy/5.0.9").await, vec!["5.0.9.1"]);
+    assert_eq!(ids("/api/v1/artifacts/tools/tlsproxy/6").await, vec!["6.0.0.1"]);
+}
+
+#[tokio::test]
+async fn selector_route_still_accepts_an_arch() {
+    let s = server().await;
+    s.push("5.0.1", "x").await;
+    // A non-numeric third segment means arch, not pin.
+    let builds: Vec<serde_json::Value> = s
+        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/amd64")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(builds.len(), 1);
+}
+
+#[tokio::test]
+async fn latest_serves_the_binary_named_after_the_artifact() {
+    let s = server().await;
+    s.push("5.0.1", "the-binary").await;
+
+    let resp = s
+        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["content-disposition"],
+        r#"attachment; filename="tlsproxy""#,
+        "curl -OJ should land on the artifact name"
+    );
+    assert_eq!(resp.headers()["accept-ranges"], "bytes");
+    assert_eq!(resp.text().await.unwrap(), "the-binary");
+
+    // The arch-less, pin-less form takes the newest of anything.
+    s.push("5.0.2", "newer").await;
+    let any = s
+        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/latest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(any.headers()["x-binstore-version"], "5.0.2");
+    assert_eq!(any.text().await.unwrap(), "newer");
+}
+
+#[tokio::test]
+async fn latest_never_serves_a_yanked_build() {
+    let s = server().await;
+    s.push("5.0.1", "good").await;
+    s.push("5.0.1", "bad").await;
+    s.admin(
+        reqwest::Method::POST,
+        "/api/v1/artifacts/tools/tlsproxy/amd64/5.0.1/2/yank",
+    )
+    .json(&serde_json::json!({"value": true}))
+    .send()
+    .await
+    .unwrap();
+
+    let resp = s
+        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-binstore-build"], "1");
+    assert_eq!(resp.text().await.unwrap(), "good");
+}
+
+/// Guessing an arch would eventually hand a machine the wrong binary, so an
+/// ambiguous request fails with the available choices instead.
+#[tokio::test]
+async fn latest_refuses_to_guess_between_arches() {
+    let s = server().await;
+    s.push("5.0.1", "amd64-bytes").await;
+    s.admin(
+        reqwest::Method::POST,
+        "/api/v1/artifacts/tools/tlsproxy/arm64/5.0.1",
+    )
+    .body("arm64-bytes")
+    .send()
+    .await
+    .unwrap();
+
+    let ambiguous = s
+        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous.status(), 400);
+    let msg = ambiguous.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(msg.contains("amd64") && msg.contains("arm64"), "{msg}");
+
+    // Naming one resolves it.
+    let chosen = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest?arch=arm64",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chosen.status(), 200);
+    assert_eq!(chosen.text().await.unwrap(), "arm64-bytes");
+}
+
+#[tokio::test]
+async fn download_honours_byte_ranges() {
+    let s = server().await;
+    // 26 bytes, so offsets are easy to reason about.
+    s.push("5.0.1", "abcdefghijklmnopqrstuvwxyz").await;
+    let url = "/api/v1/download/tools/tlsproxy/amd64?pin=5.0.1";
+
+    let full = s.reader(reqwest::Method::GET, url).send().await.unwrap();
+    assert_eq!(full.status(), 200);
+    assert_eq!(
+        full.headers()["accept-ranges"], "bytes",
+        "range support must be advertised even on full responses"
+    );
+
+    // bytes=0-9 is ten bytes, inclusive at both ends.
+    let head = s
+        .reader(reqwest::Method::GET, url)
+        .header("Range", "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 206);
+    assert_eq!(head.headers()["content-range"], "bytes 0-9/26");
+    assert_eq!(head.headers()["content-length"], "10");
+    assert_eq!(head.text().await.unwrap(), "abcdefghij");
+
+    // Middle slice.
+    let mid = s
+        .reader(reqwest::Method::GET, url)
+        .header("Range", "bytes=10-14")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mid.status(), 206);
+    assert_eq!(mid.headers()["content-range"], "bytes 10-14/26");
+    assert_eq!(mid.text().await.unwrap(), "klmno");
+
+    // Open-ended: the `curl -C -` resume pattern.
+    let tail = s
+        .reader(reqwest::Method::GET, url)
+        .header("Range", "bytes=20-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tail.status(), 206);
+    assert_eq!(tail.headers()["content-range"], "bytes 20-25/26");
+    assert_eq!(tail.text().await.unwrap(), "uvwxyz");
+
+    // Suffix.
+    let suffix = s
+        .reader(reqwest::Method::GET, url)
+        .header("Range", "bytes=-6")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suffix.status(), 206);
+    assert_eq!(suffix.headers()["content-range"], "bytes 20-25/26");
+    assert_eq!(suffix.text().await.unwrap(), "uvwxyz");
+}
+
+#[tokio::test]
+async fn unsatisfiable_range_returns_416_with_the_real_length() {
+    let s = server().await;
+    s.push("5.0.1", "abcdefghijklmnopqrstuvwxyz").await;
+
+    let resp = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/download/tools/tlsproxy/amd64?pin=5.0.1",
+        )
+        .header("Range", "bytes=100-200")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 416);
+    // Tells the client the true size so it can retry sensibly.
+    assert_eq!(resp.headers()["content-range"], "bytes */26");
+}
+
+#[tokio::test]
+async fn ranges_reassemble_into_the_original_bytes() {
+    let s = server().await;
+    // Larger than one chunk, to exercise real streaming rather than a single buffer.
+    let body: &'static str = Box::leak(
+        std::iter::repeat("0123456789abcdef")
+            .take(4096)
+            .collect::<String>()
+            .into_boxed_str(),
+    );
+    s.push("5.0.1", body).await;
+    let url = "/api/v1/download/tools/tlsproxy/amd64/5.0.1/1";
+    let total = body.len() as u64;
+
+    // Fetch in 7000-byte slices and stitch them back together.
+    let mut assembled = Vec::new();
+    let mut offset = 0u64;
+    while offset < total {
+        let end = (offset + 6999).min(total - 1);
+        let part = s
+            .reader(reqwest::Method::GET, url)
+            .header("Range", format!("bytes={offset}-{end}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(part.status(), 206);
+        assert_eq!(
+            part.headers()["content-range"],
+            format!("bytes {offset}-{end}/{total}")
+        );
+        assembled.extend_from_slice(&part.bytes().await.unwrap());
+        offset = end + 1;
+    }
+    assert_eq!(assembled.len() as u64, total);
+    assert_eq!(assembled, body.as_bytes(), "ranges must reassemble exactly");
+}
+
+#[tokio::test]
+async fn malformed_and_multi_ranges_fall_back_to_the_whole_object() {
+    let s = server().await;
+    s.push("5.0.1", "abcdefghijklmnopqrstuvwxyz").await;
+    let url = "/api/v1/download/tools/tlsproxy/amd64?pin=5.0.1";
+
+    // RFC 9110 lets a server ignore a Range it will not honour.
+    for header in ["bytes=0-9,20-25", "items=0-9", "nonsense", "bytes=9-0"] {
+        let resp = s
+            .reader(reqwest::Method::GET, url)
+            .header("Range", header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "Range: {header} should serve the whole object");
+        assert_eq!(resp.text().await.unwrap().len(), 26);
+    }
+}
+
 #[tokio::test]
 async fn yanked_builds_disappear_from_resolution_but_remain_listed() {
     let s = server().await;

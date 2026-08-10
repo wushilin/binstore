@@ -366,6 +366,17 @@ fn client_for_manifest(m: &Manifest, config: &Option<PathBuf>) -> anyhow::Result
     )?)
 }
 
+/// Would anything read `cargo metadata`'s answer?
+///
+/// Three things can come from cargo: the binary to publish, the artifact's
+/// name, and its version. When the caller supplies the binary and the manifest
+/// (or a flag) supplies the other two, cargo has nothing left to contribute —
+/// and running it anyway makes `publish` fail on a machine with no Rust
+/// toolchain, publishing a prebuilt binary it never needed to compile.
+fn cargo_is_needed(have_file: bool, have_name: bool, have_version: bool) -> bool {
+    !(have_file && have_name && have_version)
+}
+
 /// True when a `cargo metadata` failure means "no Cargo.toml here" rather
 /// than a real problem. Matches cargo's own wording (`could not find
 /// \`Cargo.toml\` in ... or any parent directory`) instead of treating every
@@ -652,16 +663,24 @@ async fn run() -> anyhow::Result<ExitCode> {
             let entry: &ArtifactEntry = m.select(name.as_deref())?;
 
             let dir = std::env::current_dir()?;
-            // "No Cargo.toml here" is the unremarkable non-Rust case and is
-            // not an error until something needs a field only cargo could
-            // supply. Every other cargo failure — a malformed Cargo.toml, a
-            // resolver error — is a real problem: swallowing it published a
-            // stale binary silently whenever the manifest happened to carry a
-            // version. Same test `Init` uses, so the two cannot drift.
-            let pkg = match binstore::cargo::run_metadata(&dir) {
-                Ok(p) => Some(p),
-                Err(ref e) if cargo_metadata_says_no_project(e) => None,
-                Err(e) => return Err(e.into()),
+            // Don't ask cargo for what nothing is going to read. When the
+            // binary is given and the manifest names both the artifact and its
+            // version, `pkg` is never consulted, and requiring cargo anyway
+            // makes publishing a prebuilt binary fail on a machine that has no
+            // Rust toolchain at all.
+            //
+            // Where cargo IS needed, only "no Cargo.toml here" is tolerated:
+            // a malformed manifest or a resolver error is a real problem, and
+            // swallowing it published a stale binary silently. Same test
+            // `Init` uses, so the two cannot drift.
+            let pkg = if cargo_is_needed(file.is_some(), entry.name.is_some(), version.is_some() || entry.version.is_some()) {
+                match binstore::cargo::run_metadata(&dir) {
+                    Ok(p) => Some(p),
+                    Err(ref e) if cargo_metadata_says_no_project(e) => None,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                None
             };
 
             let host = binstore::cargo::map_arch(std::env::consts::ARCH);
@@ -896,6 +915,12 @@ async fn update(
         arch: sidecar.arch.clone(),
     };
     let client = client_for(config)?;
+    // Before any install, exactly as `Get` and `Sync` do: a `source` the
+    // sidecar writer will refuse must not first replace the binary and then
+    // fail, leaving an installed file whose sidecar describes the build it
+    // used to be.
+    let source = endpoint_of(config);
+    Sidecar::check_source(&source, &meta_path)?;
 
     // An explicit target overrides both the pin and the forward-only rule.
     if let Some(seq) = force_build {
@@ -907,7 +932,7 @@ async fn update(
         if let Err(e) = client.install(&build, path).await {
             return Ok(report(e));
         }
-        Sidecar::from_build(&build, sidecar.pin, endpoint_of(config)).write(&meta_path)?;
+        Sidecar::from_build(&build, sidecar.pin, source).write(&meta_path)?;
         println!("moved to {}", build.full_id());
         return Ok(ExitCode::from(client::exit::UPDATED as u8));
     }
@@ -933,7 +958,7 @@ async fn update(
         if let Err(e) = client.install(build, path).await {
             return Ok(report(e));
         }
-        Sidecar::from_build(build, sidecar.pin, endpoint_of(config)).write(&meta_path)?;
+        Sidecar::from_build(build, sidecar.pin, source).write(&meta_path)?;
         println!("moved back to {}", build.full_id());
         return Ok(ExitCode::from(client::exit::ROLLED_BACK as u8));
     }
@@ -979,7 +1004,7 @@ async fn update(
             if let Err(e) = client.install(&target, path).await {
                 return Ok(report(e));
             }
-            Sidecar::from_build(&target, sidecar.pin.clone(), endpoint_of(config))
+            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone())
                 .write(&meta_path)?;
             println!(
                 "updated {} to {} ({})",
@@ -992,7 +1017,7 @@ async fn update(
             if let Err(e) = client.install(&target, path).await {
                 return Ok(report(e));
             }
-            Sidecar::from_build(&target, sidecar.pin.clone(), endpoint_of(config))
+            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone())
                 .write(&meta_path)?;
             println!(
                 "pin {} no longer covers {from}; moved to {to}",
@@ -1007,7 +1032,7 @@ async fn update(
             if let Err(e) = client.install(&target, path).await {
                 return Ok(report(e));
             }
-            Sidecar::from_build(&target, sidecar.pin.clone(), endpoint_of(config))
+            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone())
                 .write(&meta_path)?;
             // Yanked is the common cause, but an outright delete lands here too.
             eprintln!("build {from} is no longer available, rolling back to {to}");
@@ -1153,6 +1178,30 @@ mod tests {
     fn an_absent_config_is_simply_not_a_source() {
         let dir = tempfile::tempdir().unwrap();
         assert!(endpoint_credentials(&dir.path().join("nope")).is_none());
+    }
+
+    /// `publish` must not require a Rust toolchain to upload a binary someone
+    /// else built. Requiring `cargo metadata` to succeed made
+    /// `CargoError::Spawn` — cargo simply not on PATH — fatal even when
+    /// nothing was going to read its answer.
+    #[test]
+    fn cargo_is_consulted_only_when_something_would_read_it() {
+        assert!(
+            !cargo_is_needed(true, true, true),
+            "binary given, name and version in the manifest: cargo has nothing to add"
+        );
+        assert!(
+            cargo_is_needed(false, true, true),
+            "no binary means cargo has to build and locate one"
+        );
+        assert!(
+            cargo_is_needed(true, false, true),
+            "the name would have to come from the package"
+        );
+        assert!(
+            cargo_is_needed(true, true, false),
+            "the version would have to come from the package"
+        );
     }
 
     #[test]

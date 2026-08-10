@@ -236,7 +236,24 @@ fn env_bool(v: Option<String>) -> bool {
     crate::config::flag_is_true(v.as_deref())
 }
 
-pub fn credentials_from_env(get: &dyn Fn(&str) -> Option<String>) -> Option<Credentials> {
+/// Credentials from the environment, for the endpoint the environment itself
+/// names.
+///
+/// `BINSTORE_ENDPOINT` is required, and must match: without it the environment
+/// is the one unbound tier left, and it is the tier that exists *for CI* —
+/// precisely where the committed manifest is most likely to be attacker-
+/// influenced. A runner that exports `BINSTORE_READ_TOKEN` alone would
+/// otherwise hand that token to whatever host a one-line pull request put in
+/// `endpoint =`. Requiring `BINSTORE_ENDPOINT` costs nothing, because setting
+/// it is already how CI overrides the manifest's endpoint.
+pub fn credentials_from_env(
+    get: &dyn Fn(&str) -> Option<String>,
+    endpoint: &str,
+) -> Option<Credentials> {
+    let declared = get("BINSTORE_ENDPOINT")?;
+    if normalize_endpoint(&declared) != normalize_endpoint(endpoint) {
+        return None;
+    }
     let read_token = get("BINSTORE_READ_TOKEN");
     let admin = pair(get("BINSTORE_ADMIN_USER"), get("BINSTORE_ADMIN_PASSWORD"));
     if read_token.is_none() && admin.is_none() {
@@ -277,16 +294,17 @@ pub struct CredentialSources<'a> {
 /// First hit wins: environment, `--config`, the per-user file, then the
 /// machine-wide file. Servers keep working with nothing but `/etc/binstore/config`.
 ///
-/// Every file tier is matched on the endpoint it declares, not just the
-/// per-user one: a config for endpoint A is a miss for a manifest naming
-/// endpoint B, never a hit. The environment is the one exception, because it
-/// is set by whoever runs the command rather than by the repository.
+/// Every tier is matched on the endpoint it declares — the environment through
+/// `BINSTORE_ENDPOINT`, the files through their own `endpoint` key. A source
+/// for endpoint A is a miss for a manifest naming endpoint B, never a hit,
+/// because the manifest is committed and whoever can edit it would otherwise
+/// choose where this machine's credentials get spent.
 pub fn resolve_credentials(
     endpoint: &str,
     s: &CredentialSources<'_>,
 ) -> Result<Credentials, ManifestError> {
     let want = normalize_endpoint(endpoint);
-    if let Some(c) = credentials_from_env(s.env).filter(|c| !c.is_empty()) {
+    if let Some(c) = credentials_from_env(s.env, &want).filter(|c| !c.is_empty()) {
         return Ok(c);
     }
     if let Some(c) = s.explicit.as_ref().and_then(|e| e.matching(&want)) {
@@ -308,11 +326,22 @@ pub fn resolve_credentials(
     // "no credentials" plus a config file sitting right there is otherwise an
     // hour of staring at a file that looks correct in isolation.
     let mut tried = String::from(
-        "BINSTORE_READ_TOKEN/BINSTORE_ADMIN_USER+BINSTORE_ADMIN_PASSWORD, \
-         --config, ~/.config/binstore/credentials.toml, /etc/binstore/config \
-         (a file source counts only when it names this endpoint itself and \
-         carries a read_token or an admin_user/admin_password pair)",
+        "BINSTORE_READ_TOKEN/BINSTORE_ADMIN_USER+BINSTORE_ADMIN_PASSWORD (with \
+         BINSTORE_ENDPOINT naming this endpoint), --config, \
+         ~/.config/binstore/credentials.toml, /etc/binstore/config (every source \
+         counts only when it names this endpoint itself and carries a read_token \
+         or an admin_user/admin_password pair)",
     );
+    if let Some(declared) = (s.env)("BINSTORE_ENDPOINT") {
+        if normalize_endpoint(&declared) != want {
+            tried.push_str(&format!(
+                "; BINSTORE_ENDPOINT is {}",
+                normalize_endpoint(&declared)
+            ));
+        }
+    } else if (s.env)("BINSTORE_READ_TOKEN").is_some() || (s.env)("BINSTORE_ADMIN_USER").is_some() {
+        tried.push_str("; the environment carries credentials but no BINSTORE_ENDPOINT to bind them to");
+    }
     for source in [&s.explicit, &s.machine].into_iter().flatten() {
         if normalize_endpoint(&source.endpoint) != want {
             tried.push_str(&format!(
@@ -632,6 +661,7 @@ read_token = "other-tok"
     #[test]
     fn env_beats_every_file() {
         let env = |k: &str| match k {
+            "BINSTORE_ENDPOINT" => Some("https://binstore.internal:8080".to_string()),
             "BINSTORE_READ_TOKEN" => Some("env-tok".to_string()),
             _ => None,
         };
@@ -649,24 +679,84 @@ read_token = "other-tok"
     #[test]
     fn env_needs_both_halves_of_an_admin_pair() {
         let env = |k: &str| match k {
+            "BINSTORE_ENDPOINT" => Some("https://x".to_string()),
             "BINSTORE_ADMIN_USER" => Some("admin".to_string()),
             _ => None,
         };
         assert!(
-            credentials_from_env(&env).is_none(),
+            credentials_from_env(&env, "https://x").is_none(),
             "a user with no password is not a credential"
         );
+    }
+
+    /// The environment was the last unbound tier, and it is the tier the spec
+    /// puts there *for CI* — exactly where a committed manifest is most likely
+    /// to be attacker-influenced. A runner exporting only `BINSTORE_READ_TOKEN`
+    /// must not hand it to whatever host a one-line pull request wrote into
+    /// `endpoint =`.
+    #[test]
+    fn env_credentials_without_binstore_endpoint_authenticate_nothing() {
+        let env = |k: &str| match k {
+            "BINSTORE_READ_TOKEN" => Some("ci-token".to_string()),
+            "BINSTORE_ADMIN_USER" => Some("admin".to_string()),
+            "BINSTORE_ADMIN_PASSWORD" => Some("ci-password".to_string()),
+            _ => None,
+        };
+        assert!(
+            credentials_from_env(&env, "https://attacker.example.com").is_none(),
+            "unbound environment credentials are not for any particular endpoint"
+        );
+
+        let s = CredentialSources {
+            env: &env,
+            explicit: None,
+            user_file: None,
+            machine: None,
+        };
+        let err = resolve_credentials("https://attacker.example.com", &s).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("ci-token") && !msg.contains("ci-password"), "{msg}");
+        assert!(
+            msg.contains("BINSTORE_ENDPOINT"),
+            "the fix is to name the endpoint; say so: {msg}"
+        );
+    }
+
+    #[test]
+    fn env_credentials_are_used_only_for_the_endpoint_they_name() {
+        let env = |k: &str| match k {
+            "BINSTORE_ENDPOINT" => Some("https://ci.internal:8080/".to_string()),
+            "BINSTORE_READ_TOKEN" => Some("ci-token".to_string()),
+            _ => None,
+        };
+        let s = CredentialSources {
+            env: &env,
+            explicit: None,
+            user_file: None,
+            machine: None,
+        };
+        let err = resolve_credentials("https://attacker.example.com", &s).unwrap_err();
+        assert!(
+            err.to_string().contains("BINSTORE_ENDPOINT is https://ci.internal:8080"),
+            "say which endpoint the environment is bound to: {err}"
+        );
+
+        // Trailing slashes are noise here as everywhere else.
+        let c = resolve_credentials("https://ci.internal:8080", &s).unwrap();
+        assert_eq!(c.read_token.as_deref(), Some("ci-token"));
+        assert!(c.source.contains("environment"), "{}", c.source);
     }
 
     #[test]
     fn tls_skip_verify_env_accepts_only_true_or_1() {
         let with = |val: &'static str| {
             let env = move |k: &str| match k {
+                "BINSTORE_ENDPOINT" => Some("https://x".to_string()),
                 "BINSTORE_READ_TOKEN" => Some("tok".to_string()),
                 "BINSTORE_TLS_SKIP_VERIFY" => Some(val.to_string()),
                 _ => None,
             };
-            credentials_from_env(&env).unwrap().tls_skip_verify
+            credentials_from_env(&env, "https://x").unwrap().tls_skip_verify
         };
         assert!(with("1"));
         assert!(with("true"));
@@ -677,11 +767,12 @@ read_token = "other-tok"
         assert!(!with(""));
 
         let no_var = |k: &str| match k {
+            "BINSTORE_ENDPOINT" => Some("https://x".to_string()),
             "BINSTORE_READ_TOKEN" => Some("tok".to_string()),
             _ => None,
         };
         assert!(
-            !credentials_from_env(&no_var).unwrap().tls_skip_verify,
+            !credentials_from_env(&no_var, "https://x").unwrap().tls_skip_verify,
             "unset must not silently disable certificate checking"
         );
     }

@@ -303,7 +303,8 @@ binstore gen-credentials --endpoint https://binstore.internal:8080 \
 # wrote ~/.config/binstore/credentials.toml
 ```
 
-Order: `BINSTORE_*` environment variables, `--config` (when you passed one),
+Order: `BINSTORE_*` environment variables (only with `BINSTORE_ENDPOINT` set,
+see below), `--config` (when you passed one),
 `~/.config/binstore/credentials.toml`, then `/etc/binstore/config`. First hit
 wins — a machine running `publish` or `sync` needs nothing but its normal
 `/etc/binstore/config`; a developer's laptop typically uses the per-user file
@@ -322,10 +323,23 @@ admin_user/admin_password pair); /etc/binstore/config is for https://binstore.in
 ```
 
 `binstore.toml` is committed, so it names whatever endpoint its author chose.
-Matching every file on its own endpoint is what keeps a `git clone` — or a
+Matching every source on its own endpoint is what keeps a `git clone` — or a
 one-line pull request editing `endpoint =` — from spending this machine's admin
-password against someone else's host. Environment variables are the one
-exception, because you set those yourself when you run the command.
+password against someone else's host.
+
+That includes the environment. `BINSTORE_READ_TOKEN` and the admin pair are used
+only when `BINSTORE_ENDPOINT` is set and names the same endpoint:
+
+```sh
+# CI: bind the credentials to the endpoint they belong to
+export BINSTORE_ENDPOINT=https://binstore.internal:8080
+export BINSTORE_ADMIN_USER=admin BINSTORE_ADMIN_PASSWORD=...
+binstore publish
+```
+
+Without `BINSTORE_ENDPOINT` the variables authenticate nothing, and the error
+says so. This is the tier CI uses, and CI is exactly where the committed
+manifest is most likely to have been edited by someone you are still reviewing.
 
 ### Deploying with a manifest
 

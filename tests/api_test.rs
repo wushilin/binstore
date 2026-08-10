@@ -88,6 +88,48 @@ impl Server {
         assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
         resp.json().await.unwrap()
     }
+
+    /// Push to arbitrary coordinates, unlike `push` which is pinned to
+    /// tools/tlsproxy/amd64 for tests that don't care about grouping. Takes
+    /// anything reqwest can turn into a body, so a borrowed `Vec<u8>` works as
+    /// well as a `&'static str`.
+    async fn push_at(
+        &self,
+        group: &str,
+        name: &str,
+        arch: &str,
+        version: &str,
+        body: impl Into<reqwest::Body>,
+    ) -> serde_json::Value {
+        let resp = self
+            .admin(
+                reqwest::Method::POST,
+                &format!("/api/v1/artifacts/{group}/{name}/{arch}/{version}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
+        resp.json().await.unwrap()
+    }
+
+    /// GET a UI page as the signed-in admin. The client's cookie jar keeps the
+    /// session from `/ui/login`, so nothing else needs to pass a cookie by hand.
+    async fn ui_get(&self, path: &str) -> String {
+        let login = self
+            .http
+            .post(self.url("/ui/login"))
+            .form(&[("username", "admin"), ("password", ADMIN_PASS)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 303, "admin login should succeed");
+
+        let resp = self.http.get(self.url(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "GET {path}");
+        resp.text().await.unwrap()
+    }
 }
 
 #[tokio::test]
@@ -750,4 +792,43 @@ async fn builds_page_leads_with_build_time_and_trails_with_seq() {
     );
     // Builds are immutable: there must be no edit affordance.
     assert!(!page.to_lowercase().contains(">edit<"));
+}
+
+#[tokio::test]
+async fn index_lists_one_row_per_artifact_not_per_arch() {
+    let s = server().await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "a").await;
+    s.push_at("tools", "tlsproxy", "arm64", "5.0.1", "b").await;
+    let html = s.ui_get("/").await;
+
+    let rows = html.matches("<tr").count() - 1; // minus the header row
+    assert_eq!(rows, 1, "two arches of one artifact are one row, not two");
+    assert!(
+        html.contains("amd64") && html.contains("arm64"),
+        "both arches are chips"
+    );
+}
+
+#[tokio::test]
+async fn index_filters_by_query() {
+    let s = server().await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "a").await;
+    s.push_at("tools", "otherthing", "amd64", "1.0.0", "b").await;
+
+    let all = s.ui_get("/").await;
+    assert!(all.contains("tlsproxy") && all.contains("otherthing"));
+
+    let filtered = s.ui_get("/?q=tlsp").await;
+    assert!(filtered.contains("tlsproxy"));
+    assert!(!filtered.contains("otherthing"), "q must exclude non-matches");
+}
+
+#[tokio::test]
+async fn sizes_are_human_readable_not_raw_bytes() {
+    let s = server().await;
+    let big = vec![0u8; 1_500_000];
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", big).await;
+    let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    assert!(html.contains("1.4 MB"), "expected a human size, got:\n{html}");
+    assert!(!html.contains("1500000"), "raw byte counts are not for reading");
 }

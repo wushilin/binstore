@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use std::sync::Arc;
 
-pub(crate) use style::STYLE;
+pub(crate) use style::{COPY_JS, STYLE};
 
 /// Escape text for HTML interpolation.
 pub(crate) fn esc(s: &str) -> String {
@@ -28,20 +28,48 @@ pub(crate) fn esc(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Human-readable size. Raw byte counts are for machines.
+pub(crate) fn fmt_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let (val, unit) = if b < KB * KB {
+        (b / KB, "KB")
+    } else if b < KB * KB * KB {
+        (b / (KB * KB), "MB")
+    } else {
+        (b / (KB * KB * KB), "GB")
+    };
+    format!("{val:.1} {unit}")
+}
+
+pub(crate) fn chip(class: &str, label: &str) -> String {
+    format!(r#"<span class="chip {class}">{}</span>"#, esc(label))
+}
+
+pub(crate) fn copy_button(value: &str) -> String {
+    format!(
+        r#"<button class="copy" data-copy="{}" title="Copy">copy</button>"#,
+        esc(value)
+    )
+}
+
 pub(crate) fn page(title: &str, user: &str, body: &str) -> Html<String> {
     Html(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8">
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{t} — binstore</title><style>{style}</style></head><body>
-<header><h1><a href="/" style="color:inherit;text-decoration:none">binstore</a></h1>
-<span class="dim" style="font-size:.8rem">{t}</span>
-<span style="margin-left:auto"></span>
-<span class="dim" style="font-size:.8rem">{u}</span>
+<header><a class="mark" href="/">binstore</a><span class="sep">▸</span>
+<span class="dim">{t}</span><span class="spacer"></span>
+<span class="who">{u}</span>
 <form class="inline" method="post" action="/ui/logout"><button>sign out</button></form>
-</header><main>{body}</main></body></html>"#,
+</header><main>{body}</main><script>{js}</script></body></html>"#,
         t = esc(title),
         u = esc(user),
         style = STYLE,
+        js = COPY_JS,
         body = body
     ))
 }
@@ -50,17 +78,32 @@ pub(crate) fn page(title: &str, user: &str, body: &str) -> Html<String> {
 
 async fn login_page() -> Html<String> {
     Html(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8">
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sign in — binstore</title><style>{STYLE}</style></head><body>
 <main style="max-width:360px;margin-top:12vh">
-<h2 style="margin-top:0">binstore</h2>
-<form method="post" action="/ui/login" class="card">
-<label>User</label><input name="username" autofocus autocomplete="username">
-<label>Password</label><input name="password" type="password" autocomplete="current-password">
-<p><button style="padding:.4rem 1rem">Sign in</button></p>
-</form></main></body></html>"#
+<h1>binstore</h1>{}</main></body></html>"#,
+        login_form(None)
     ))
+}
+
+/// Shared by the plain login page and the post-failure re-render, so the two
+/// never drift out of sync with each other.
+fn login_form(error: Option<&str>) -> String {
+    let msg = error
+        .map(|m| format!(r#"<div class="msg">{}</div>"#, esc(m)))
+        .unwrap_or_default();
+    format!(
+        r#"{msg}<div class="panel">
+<div class="eyebrow">Sign in</div>
+<form method="post" action="/ui/login">
+<div class="row">
+<div class="field"><label>User</label><input name="username" autofocus autocomplete="username"></div>
+<div class="field"><label>Password</label><input name="password" type="password" autocomplete="current-password"></div>
+</div>
+<div class="actions"><button class="primary" type="submit">Sign in</button></div>
+</form></div>"#
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -76,14 +119,10 @@ async fn do_login(State(st): State<AppState>, Form(f): Form<LoginForm>) -> Respo
         return (
             StatusCode::UNAUTHORIZED,
             Html(format!(
-                r#"<!doctype html><html><head><meta charset="utf-8"><title>Sign in — binstore</title>
+                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign in — binstore</title>
 <style>{STYLE}</style></head><body><main style="max-width:360px;margin-top:12vh">
-<h2 style="margin-top:0">binstore</h2>
-<div class="msg err">Invalid credentials.</div>
-<form method="post" action="/ui/login" class="card">
-<label>User</label><input name="username" autofocus>
-<label>Password</label><input name="password" type="password">
-<p><button style="padding:.4rem 1rem">Sign in</button></p></form></main></body></html>"#
+<h1>binstore</h1>{}</main></body></html>"#,
+                login_form(Some("Invalid credentials."))
             )),
         )
             .into_response();
@@ -120,7 +159,7 @@ pub(crate) fn error_page(user: &str, message: &str) -> Response {
     page(
         "Error",
         user,
-        &format!(r#"<div class="msg err">{}</div>"#, esc(message)),
+        &format!(r#"<div class="msg">{}</div>"#, esc(message)),
     )
     .into_response()
 }
@@ -153,5 +192,13 @@ mod tests {
         assert_eq!(esc("a&b"), "a&amp;b");
         assert_eq!(esc("\"x\""), "&quot;x&quot;");
         assert_eq!(esc("it's"), "it&#39;s");
+    }
+
+    #[test]
+    fn fmt_size_is_readable_at_every_scale() {
+        assert_eq!(fmt_size(512), "512 B");
+        assert_eq!(fmt_size(1024), "1.0 KB");
+        assert_eq!(fmt_size(1_500_000), "1.4 MB");
+        assert_eq!(fmt_size(3_221_225_472), "3.0 GB");
     }
 }

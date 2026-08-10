@@ -130,6 +130,21 @@ impl Server {
         assert_eq!(resp.status(), 200, "GET {path}");
         resp.text().await.unwrap()
     }
+
+    /// Yank a build via the real API route (confirmed against `set_yank` in
+    /// `src/api.rs`: `POST .../{seq}/yank` with a `{"value": bool}` body).
+    async fn yank(&self, group: &str, name: &str, arch: &str, version: &str, seq: u64) {
+        let resp = self
+            .admin(
+                reqwest::Method::POST,
+                &format!("/api/v1/artifacts/{group}/{name}/{arch}/{version}/{seq}/yank"),
+            )
+            .json(&serde_json::json!({"value": true}))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "yank failed: {:?}", resp.status());
+    }
 }
 
 #[tokio::test]
@@ -831,4 +846,71 @@ async fn sizes_are_human_readable_not_raw_bytes() {
     let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
     assert!(html.contains("1.4 MB"), "expected a human size, got:\n{html}");
     assert!(!html.contains("1500000"), "raw byte counts are not for reading");
+}
+
+#[tokio::test]
+async fn artifact_page_lists_every_version_not_just_the_newest() {
+    let s = server().await;
+    s.push("5.0.0", "a").await;
+    s.push("5.0.1", "b").await;
+    s.push("5.0.2", "c").await;
+
+    let html = s.ui_get("/a/tools/tlsproxy").await;
+    for v in ["5.0.0", "5.0.1", "5.0.2"] {
+        assert!(html.contains(v), "older versions must be reachable; missing {v}");
+    }
+}
+
+#[tokio::test]
+async fn the_serving_build_is_marked_and_a_yanked_one_never_is() {
+    let s = server().await;
+    s.push("5.0.1", "one").await; // seq 1
+    s.push("5.0.1", "two").await; // seq 2
+    s.yank("tools", "tlsproxy", "amd64", "5.0.1", 2).await;
+
+    let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+
+    // Split on the literal opening of a classed row rather than bare "<tr":
+    // the page's own <style> block spells out `tr.is-live`/`tr.is-dead` as CSS
+    // selectors, so a plain "<tr" split would count that text as a row too.
+    let live_rows: Vec<&str> = html.split(r#"<tr class="#).filter(|r| r.starts_with("\"is-live")).collect();
+    assert_eq!(live_rows.len(), 1, "exactly one build serves a pin");
+    assert!(
+        live_rows[0].contains("5.0.1.1"),
+        "yanking build 2 must move serving to build 1, got:\n{}",
+        live_rows[0]
+    );
+
+    let dead_rows: Vec<&str> = html.split(r#"<tr class="#).filter(|r| r.starts_with("\"is-dead")).collect();
+    assert_eq!(dead_rows.len(), 1);
+    assert!(dead_rows[0].contains("5.0.1.2"));
+}
+
+#[tokio::test]
+async fn a_build_page_offers_a_copyable_install_command() {
+    let s = server().await;
+    s.push("5.0.1", "x").await;
+    let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    assert!(html.contains("data-copy="), "copy buttons are the point of the page");
+    assert!(html.contains("binstore get"), "the command must be ready to paste");
+}
+
+#[tokio::test]
+async fn index_serving_cell_names_the_arch_when_more_than_one_exists() {
+    // seq is only comparable within one (group, name, arch, version); sorting
+    // builds across arches together and rendering `full_id()` with no arch
+    // silently presents one arch's build as if it were the whole artifact's.
+    let s = server().await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "a").await;
+    s.push_at("tools", "tlsproxy", "arm64", "5.0.2", "b").await;
+
+    let html = s.ui_get("/").await;
+    assert!(
+        html.contains("amd64") && html.contains("5.0.1.1"),
+        "amd64's own serving build must be identifiable, got:\n{html}"
+    );
+    assert!(
+        html.contains("arm64") && html.contains("5.0.2.1"),
+        "arm64's own serving build must be identifiable, got:\n{html}"
+    );
 }

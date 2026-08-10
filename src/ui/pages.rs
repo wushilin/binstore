@@ -1,4 +1,4 @@
-use super::{chip, error_page, esc, fmt_size, page};
+use super::{chip, copy_button, error_page, esc, fmt_size, page};
 use crate::api::AppState;
 use crate::auth::UiSession;
 use crate::model::{Build, Coords, Ident, Pin, Version};
@@ -42,12 +42,39 @@ pub(super) async fn index(
         bs.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
         let latest = bs.iter().find(|b| !b.yanked);
 
-        let mut arches: Vec<String> = bs.iter().map(|b| b.arch.to_string()).collect();
-        arches.sort();
-        arches.dedup();
-        let arch_chips: String = arches
-            .iter()
-            .map(|a| chip("arch", a))
+        // `seq` is only comparable within one (group, name, arch, version) — see
+        // `Store::next_seq`. Sorting builds from every arch together and reading
+        // off `full_id()` (as this cell used to) silently presents one arch's
+        // build as if it spoke for the whole artifact. Resolve each arch on its
+        // own and, once there is more than one, say which is which.
+        let mut by_arch: BTreeMap<Ident, Vec<Build>> = BTreeMap::new();
+        for b in &bs {
+            by_arch.entry(b.arch.clone()).or_default().push(b.clone());
+        }
+        let serving_cell = if by_arch.len() <= 1 {
+            latest
+                .map(|b| format!(r#"<span class="mono">{}</span>"#, esc(&b.full_id())))
+                .unwrap_or_else(|| chip("dead", "all yanked"))
+        } else {
+            by_arch
+                .iter()
+                .map(|(arch, bs)| {
+                    let live = crate::model::resolve(bs.iter(), &Pin::any());
+                    format!(
+                        r#"<div>{chip} <span class="mono">{v}</span></div>"#,
+                        chip = chip("arch", arch.as_str()),
+                        v = live
+                            .map(|b| esc(&b.full_id()))
+                            .unwrap_or_else(|| chip("dead", "yanked"))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        };
+
+        let arch_chips: String = by_arch
+            .keys()
+            .map(|a| chip("arch", a.as_str()))
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -57,15 +84,13 @@ pub(super) async fn index(
         rows.push_str(&format!(
             r#"<tr><td><a class="mono" href="/a/{g}/{n}">{n}</a>
 <div class="dim mono" style="font-size:.72rem">{g}</div></td>
-<td>{arch_chips}</td><td class="mono">{live}</td>
+<td>{arch_chips}</td><td>{serving_cell}</td>
 <td class="mono">{when}<span class="dim"> · {age}</span></td>
 <td class="num dim">{vcount}</td><td class="num dim">{bcount}</td></tr>"#,
             g = esc(group.as_str()),
             n = esc(name.as_str()),
             arch_chips = arch_chips,
-            live = latest
-                .map(|b| esc(&b.full_id()))
-                .unwrap_or_else(|| chip("dead", "all yanked")),
+            serving_cell = serving_cell,
             when = latest
                 .map(|b| crate::fmt_time(b.build_time_ms))
                 .unwrap_or_default(),
@@ -159,13 +184,21 @@ pub(super) async fn builds_page(
     };
 
     let now = crate::now_ms();
+    // What a client pinned to exactly this version (any seq) would resolve to —
+    // computed with the same function the client uses, so the marker cannot
+    // disagree with what a machine actually receives.
+    let live_seq = crate::model::resolve(builds.iter(), &pin).map(|b| b.seq);
     let mut rows = String::new();
     for b in &builds {
-        let flags = match (b.yanked, b.protected) {
-            (true, true) => r#"<span class="tag yanked">yanked</span> <span class="tag kept">kept</span>"#.to_string(),
-            (true, false) => r#"<span class="tag yanked">yanked</span>"#.to_string(),
-            (false, true) => r#"<span class="tag kept">kept</span>"#.to_string(),
-            (false, false) => String::new(),
+        // A yanked build can never be "live"; the rail says which state it's in
+        // instead — "kept" is the only flag still worth a chip of its own.
+        let flags = if b.protected { chip("kept", "kept") } else { String::new() };
+        let class = if Some(b.seq) == live_seq {
+            "is-live"
+        } else if b.yanked {
+            "is-dead"
+        } else {
+            ""
         };
         let action = |path: &str, value: bool, label: &str, danger: bool, confirm: Option<String>| {
             format!(
@@ -191,15 +224,27 @@ pub(super) async fn builds_page(
             )
         };
         let full = b.full_id();
+        let download = format!(
+            r#"<a class="btn" href="/api/v1/download/{}/{}/{}/{}/{}">download</a>"#,
+            esc(c.group.as_str()),
+            esc(c.name.as_str()),
+            esc(c.arch.as_str()),
+            esc(&v.to_string()),
+            b.seq
+        );
         rows.push_str(&format!(
-            r#"<tr><td>{when}</td><td class="dim">{age}</td><td class="mono">{size}</td>
-<td class="mono dim" title="{sha}">{short}</td><td>{flags}</td>
-<td>{yank}{protect}{del}</td><td class="seq">{seq}</td></tr>"#,
+            r#"<tr class="{class}"><td><span class="dot"></span> {when}<span class="dim"> · {age}</span></td>
+<td class="mono id">{full}</td><td class="mono">{size}</td>
+<td class="mono dim" title="{sha}">{short}{copy_sha}</td><td>{flags}</td>
+<td>{yank}{protect}{del}{download}</td><td class="num dim">{seq}</td></tr>"#,
+            class = class,
             when = crate::fmt_time(b.build_time_ms),
             age = crate::fmt_age(b.build_time_ms, now),
+            full = esc(&full),
             size = fmt_size(b.size),
             sha = esc(&b.sha256),
             short = esc(&b.sha256.chars().take(12).collect::<String>()),
+            copy_sha = copy_button(&b.sha256),
             flags = flags,
             yank = if b.yanked {
                 action("yank", false, "unyank", false, None)
@@ -212,6 +257,7 @@ pub(super) async fn builds_page(
                 action("protect", true, "keep", false, None)
             },
             del = action("delete", true, "delete", true, Some(format!("Permanently delete build {full}? Yank is usually what you want — deleting cannot roll clients back."))),
+            download = download,
             seq = b.seq,
         ));
     }
@@ -220,21 +266,162 @@ pub(super) async fn builds_page(
         r#"<div class="empty">No builds of this version.</div>"#.to_string()
     } else {
         format!(
-            r#"<table><thead><tr><th>Build time</th><th>Age</th><th>Size</th><th>SHA-256</th>
-<th>Flags</th><th>Actions</th><th class="seq">Seq</th></tr></thead><tbody>{rows}</tbody></table>"#
+            r#"<table><thead><tr><th>Build time</th><th>Build</th><th>Size</th><th>SHA-256</th>
+<th>Flags</th><th>Actions</th><th>Seq</th></tr></thead><tbody>{rows}</tbody></table>"#
         )
     };
 
+    // Pinning to this exact version (no seq) is the install command an operator
+    // actually wants: it always follows whatever build is currently live here.
+    let install_cmd = format!(
+        "binstore get --group {} --name {} --arch {} --pin {} -o /usr/local/bin/{}",
+        c.group,
+        c.name,
+        c.arch,
+        v,
+        c.name.as_str()
+    );
+
     let body = format!(
-        r#"<p class="dim" style="font-size:.85rem"><a href="/">artifacts</a> / {g} / {n} / {a} / {v}</p>
-<h2>{n} {v} <span class="dim" style="font-weight:400">{a}</span></h2>{table}
+        r#"<p class="dim" style="font-size:.85rem"><a href="/">artifacts</a> / <a href="/a/{g}/{n}">{n}</a> / {a} / {v}</p>
+<h1>{n} {v} <span class="dim">{a}</span></h1>
+<div class="panel">{table}</div>
+<div class="panel">
+<div class="eyebrow">Install<span class="spacer"></span>{copy}</div>
+<div class="row"><code class="mono">{cmd}</code></div>
+</div>
 <p class="dim" style="font-size:.82rem">Builds are immutable — there is nothing to edit.
 Re-pushing this version creates a new build.</p>"#,
         g = esc(c.group.as_str()),
         n = esc(c.name.as_str()),
         a = esc(c.arch.as_str()),
         v = esc(&v.to_string()),
-        table = table
+        table = table,
+        copy = copy_button(&install_cmd),
+        cmd = esc(&install_cmd),
     );
     page(&format!("{} {}", c.name, v), &session.user, &body).into_response()
+}
+
+/// The middle page: every version of one artifact, across every arch it has
+/// been pushed for.
+///
+/// The "Serving" marker on each row is what makes this page worth having —
+/// it is the one fact an operator wants before machines pull. It is computed
+/// with `crate::model::resolve`, the same function a real client uses, so it
+/// cannot show a different answer than what a pull would actually get.
+pub(super) async fn artifact_page(
+    session: UiSession,
+    State(st): State<AppState>,
+    Path((group, name)): Path<(String, String)>,
+) -> Response {
+    let (Ok(g), Ok(n)) = (Ident::new(&group), Ident::new(&name)) else {
+        return error_page(&session.user, "invalid identifier");
+    };
+
+    let all = match st.store.all_builds().await {
+        Ok(b) => b,
+        Err(e) => return error_page(&session.user, &e.to_string()),
+    };
+    // O(store) rather than O(artifact), matching the index. Acceptable at the
+    // scale this tool targets; revisit if a store ever holds many artifacts.
+    let mine: Vec<Build> = all
+        .into_iter()
+        .filter(|b| b.group == g && b.name == n)
+        .collect();
+
+    if mine.is_empty() {
+        return error_page(&session.user, "no such artifact");
+    }
+
+    // What each arch's own unpinned client actually receives right now. `seq`
+    // is only comparable within one (group, name, arch, version) — see
+    // `Store::next_seq` — so "serving" has to be resolved per arch. Sorting
+    // every arch's builds together and picking one, as the index used to,
+    // would present one arch's build as if it spoke for all of them.
+    let mut by_arch: BTreeMap<Ident, Vec<Build>> = BTreeMap::new();
+    for b in &mine {
+        by_arch.entry(b.arch.clone()).or_default().push(b.clone());
+    }
+    let arch_live: BTreeMap<Ident, Option<Build>> = by_arch
+        .iter()
+        .map(|(a, bs)| (a.clone(), crate::model::resolve(bs.iter(), &Pin::any()).cloned()))
+        .collect();
+
+    // Group by (arch, version) so each row is a version line a pin can select.
+    let mut by_key: BTreeMap<(Ident, Version), Vec<Build>> = BTreeMap::new();
+    for b in &mine {
+        by_key
+            .entry((b.arch.clone(), b.version))
+            .or_default()
+            .push(b.clone());
+    }
+
+    let now = crate::now_ms();
+    let mut keys: Vec<_> = by_key.into_iter().collect();
+    keys.sort_by(|a, b| {
+        b.0 .1
+            .cmp(&a.0 .1)
+            .then_with(|| a.0 .0.as_str().cmp(b.0 .0.as_str()))
+    });
+
+    let mut rows = String::new();
+    for ((arch, version), builds) in keys {
+        // The build this exact (arch, version) resolves to — always within one
+        // arch, so comparing seqs here is safe.
+        let live = crate::model::resolve(builds.iter(), &Pin::any());
+        let newest = builds.iter().max_by_key(|b| b.order_key());
+        let is_live = match (live, arch_live.get(&arch).and_then(|o| o.as_ref())) {
+            (Some(b), Some(al)) => b.version == al.version && b.seq == al.seq,
+            _ => false,
+        };
+        let class = if is_live {
+            "is-live"
+        } else if live.is_none() {
+            "is-dead"
+        } else {
+            ""
+        };
+        rows.push_str(&format!(
+            r#"<tr class="{class}"><td class="rail"><span class="dot"></span></td>
+<td><a class="mono" href="/a/{g}/{n}/{a}/{v}">{v}</a></td>
+<td>{arch_chip}</td>
+<td class="mono id">{serving}</td>
+<td class="mono">{when}<span class="dim"> · {age}</span></td>
+<td class="num dim">{count}</td></tr>"#,
+            class = class,
+            g = esc(g.as_str()),
+            n = esc(n.as_str()),
+            a = esc(arch.as_str()),
+            v = esc(&version.to_string()),
+            arch_chip = chip("arch", arch.as_str()),
+            serving = live
+                .map(|b| esc(&b.full_id()))
+                .unwrap_or_else(|| chip("dead", "all yanked")),
+            when = newest
+                .map(|b| crate::fmt_time(b.build_time_ms))
+                .unwrap_or_default(),
+            age = newest
+                .map(|b| crate::fmt_age(b.build_time_ms, now))
+                .unwrap_or_default(),
+            count = builds.len(),
+        ));
+    }
+
+    let body = format!(
+        r#"<p class="dim" style="font-size:.85rem"><a href="/">artifacts</a> / {n}</p>
+<h1>{n} <span class="dim">{g}</span></h1>
+<div class="panel">
+<div class="eyebrow">Versions<span class="spacer"></span>
+<span>filled marker = what an unpinned client receives</span></div>
+<table><thead><tr><th class="rail"></th><th>Version</th><th>Arch</th>
+<th>Serving</th><th>Newest build</th><th class="num">Builds</th></tr></thead>
+<tbody>{rows}</tbody></table>
+</div>"#,
+        g = esc(g.as_str()),
+        n = esc(n.as_str()),
+        rows = rows
+    );
+
+    page(n.as_str(), &session.user, &body).into_response()
 }

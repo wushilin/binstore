@@ -170,6 +170,7 @@ pub fn router(state: AppState) -> Router {
         .route("/login", get(login_page))
         .route("/ui/login", post(do_login))
         .route("/ui/logout", post(do_logout))
+        .route("/a/{group}/{name}", get(pages::artifact_page))
         .route("/a/{group}/{name}/{arch}/{version}", get(pages::builds_page))
         .route("/ui/yank", post(actions::ui_yank))
         .route("/ui/protect", post(actions::ui_protect))

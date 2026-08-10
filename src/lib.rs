@@ -8,6 +8,7 @@ pub mod auth;
 pub mod client;
 pub mod config;
 pub mod keys;
+pub mod manifest;
 pub mod store;
 pub mod ui;
 pub mod model;

@@ -577,11 +577,19 @@ async fn run() -> anyhow::Result<ExitCode> {
 
                 let name = entry.name.clone().unwrap_or_else(|| entry.group.clone());
                 let arch = entry.arch.clone().unwrap_or_else(|| host.clone());
-                let pin: Pin = entry.pin.clone().unwrap_or_default().parse()?;
-                let c = Coords {
-                    group: Ident::new(&entry.group)?,
-                    name: Ident::new(&name)?,
-                    arch: Ident::new(&arch)?,
+                let pin_str = entry.pin.clone().unwrap_or_default();
+
+                // Manifest fields are raw, unvalidated strings (Manifest::load
+                // does no Ident/Pin checking), so a malformed entry must become
+                // a per-entry failure here rather than a `?` that would abort
+                // the loop and silently drop every artifact after it.
+                let (c, pin) = match entry_coords(&entry.group, &name, &arch, &pin_str) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("{name}: {e}");
+                        results.push(client::SyncItem::Failed(e.exit_code()));
+                        continue;
+                    }
                 };
 
                 let outcome = sync_one(&client, &c, &pin, &target, &m.endpoint, dry_run).await;
@@ -789,6 +797,30 @@ fn describe(o: &UpdateOutcome) -> String {
     }
 }
 
+/// Validate one manifest entry's coordinates and pin.
+///
+/// Pure and fallible on purpose: `Manifest::load` does no `Ident`/`Pin`
+/// checking, so this is where a malformed entry (bad group/name/arch charset,
+/// unparsable pin) turns into a reportable error instead of a panic or a `?`
+/// that would abort every other artifact in the sync.
+fn entry_coords(
+    group: &str,
+    name: &str,
+    arch: &str,
+    pin: &str,
+) -> Result<(Coords, Pin), client::ClientError> {
+    let bad = |field: &str, e: &dyn std::fmt::Display| {
+        client::ClientError::Local(format!("{field}: {e}"))
+    };
+    let c = Coords {
+        group: Ident::new(group).map_err(|e| bad("group", &e))?,
+        name: Ident::new(name).map_err(|e| bad("name", &e))?,
+        arch: Ident::new(arch).map_err(|e| bad("arch", &e))?,
+    };
+    let pin: Pin = pin.parse().map_err(|e| bad("pin", &e))?;
+    Ok((c, pin))
+}
+
 /// Install or update one artifact, reusing the same rules `update` applies.
 async fn sync_one(
     client: &Client,
@@ -801,22 +833,38 @@ async fn sync_one(
     let build = client.resolve(c, pin).await?;
     let meta_path = client::sidecar_path(target);
 
-    let Ok(sidecar) = Sidecar::read(&meta_path) else {
-        // No sidecar: a first install, so there is nothing to move backward from.
-        if dry_run {
+    let sidecar = match Sidecar::read(&meta_path) {
+        Ok(s) => s,
+        // A genuinely absent sidecar is a first install: there is nothing to
+        // move backward from. Anything else — corrupt, truncated, missing a
+        // key, unreadable for permissions — must not be folded into that same
+        // case, or `decide` never runs and a bad sidecar next to a binary
+        // newer than the pin's target gets silently downgraded and reported
+        // as an ordinary update instead of refused.
+        Err(binstore::config::ConfigError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            if dry_run {
+                return Ok(UpdateOutcome::Updated {
+                    from: "(absent)".into(),
+                    to: build.full_id(),
+                });
+            }
+            client.install(&build, target).await?;
+            Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
+                .write(&meta_path)
+                .map_err(|e| client::ClientError::Local(e.to_string()))?;
             return Ok(UpdateOutcome::Updated {
                 from: "(absent)".into(),
                 to: build.full_id(),
             });
         }
-        client.install(&build, target).await?;
-        Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
-            .write(&meta_path)
-            .map_err(|e| client::ClientError::Local(e.to_string()))?;
-        return Ok(UpdateOutcome::Updated {
-            from: "(absent)".into(),
-            to: build.full_id(),
-        });
+        Err(e) => {
+            return Err(client::ClientError::Local(format!(
+                "reading sidecar {}: {e}",
+                meta_path.display()
+            )));
+        }
     };
 
     let still_valid = client
@@ -863,4 +911,41 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
     );
     axum::serve(listener, app).await?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_coords_accepts_valid_fields() {
+        let (c, pin) = entry_coords("tools", "tlsproxy", "amd64", "5.0").unwrap();
+        assert_eq!(c.group.as_str(), "tools");
+        assert_eq!(c.name.as_str(), "tlsproxy");
+        assert_eq!(c.arch.as_str(), "amd64");
+        assert_eq!(pin.to_string(), "5.0");
+    }
+
+    #[test]
+    fn entry_coords_accepts_an_empty_pin_as_any() {
+        let (_, pin) = entry_coords("tools", "tlsproxy", "amd64", "").unwrap();
+        assert!(pin.is_empty());
+    }
+
+    /// A bad `arch` must fail this entry alone, not abort the whole sync — the
+    /// caller turns this into `SyncItem::Failed` and continues to the next
+    /// manifest entry.
+    #[test]
+    fn entry_coords_rejects_a_bad_arch() {
+        let err = entry_coords("tools", "tlsproxy", "bad/arch", "5.0").unwrap_err();
+        assert_eq!(err.exit_code(), client::exit::LOCAL);
+        assert!(err.to_string().contains("arch"), "{err}");
+    }
+
+    #[test]
+    fn entry_coords_rejects_an_unparsable_pin() {
+        let err = entry_coords("tools", "tlsproxy", "amd64", "5.0.1.2.3").unwrap_err();
+        assert_eq!(err.exit_code(), client::exit::LOCAL);
+        assert!(err.to_string().contains("pin"), "{err}");
+    }
 }

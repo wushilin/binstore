@@ -1,0 +1,592 @@
+//! End-to-end tests for the two commands nothing else reaches: `publish` and
+//! `sync`.
+//!
+//! They run the real binary (`CARGO_BIN_EXE_binstore`) against a real server,
+//! because both commands are mostly wiring — manifest discovery, credential
+//! resolution, cargo, exit codes — and wiring is exactly what a unit test of
+//! the pieces cannot check. The server is the same in-process axum stack
+//! `api_test` uses, on an ephemeral port over a temp-dir object store: no
+//! shared prefix, no shared port, nothing to clean up outside the temp dir.
+//!
+//! Every test here runs on a multi-thread runtime: the CLI is driven with a
+//! blocking `Command::output()`, which would otherwise never yield to the
+//! current-thread runtime and the spawned server would never answer.
+
+use binstore::api::{self, AppState};
+use binstore::auth::AuthContext;
+use binstore::config::{AuthConfig, RetentionConfig};
+use binstore::store::Store;
+use object_store::local::LocalFileSystem;
+use object_store::ObjectStore;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+const ADMIN_PASS: &str = "admin-test-pw";
+const READ_TOKEN: &str = "read-token-xyz";
+
+struct Server {
+    base: String,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+async fn server() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let os: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    let store = Store::open(os, "clitest", RetentionConfig::default())
+        .await
+        .unwrap();
+    let auth = AuthConfig {
+        read_token: READ_TOKEN.into(),
+        admin_user: "admin".into(),
+        admin_password_hash: binstore::auth::hash_password(ADMIN_PASS).unwrap(),
+    };
+    let state = AppState {
+        store: Arc::new(store),
+        auth: Arc::new(AuthContext::new(auth)),
+    };
+    let app = api::router(state.clone()).merge(binstore::ui::router(state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    Server {
+        base: format!("http://{addr}"),
+        http: reqwest::Client::new(),
+        _dir: dir,
+    }
+}
+
+impl Server {
+    async fn push(&self, version: &str, body: &'static str) {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/artifacts/tools/tlsproxy/amd64/{version}",
+                self.base
+            ))
+            .basic_auth("admin", Some(ADMIN_PASS))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
+    }
+
+    async fn yank(&self, version: &str, seq: u64) {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/artifacts/tools/tlsproxy/amd64/{version}/{seq}/yank",
+                self.base
+            ))
+            .basic_auth("admin", Some(ADMIN_PASS))
+            .json(&serde_json::json!({"value": true}))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "yank failed: {:?}", resp.status());
+    }
+
+    /// Every build the store holds for tools/tlsproxy/amd64, newest first.
+    async fn builds(&self) -> Vec<serde_json::Value> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/v1/artifacts/tools/tlsproxy/amd64/builds",
+                self.base
+            ))
+            .bearer_auth(READ_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == 404 {
+            return Vec::new();
+        }
+        assert!(resp.status().is_success(), "list failed: {:?}", resp.status());
+        resp.json().await.unwrap()
+    }
+}
+
+/// One test here genuinely compiles something, and cargo and rustup live under
+/// `HOME` — which the harness moves. Pin their directories to the real ones so
+/// moving `HOME` cannot turn "cargo metadata" into "rustup could not choose a
+/// version of cargo". Publishing a prebuilt binary needs none of this: `publish`
+/// no longer consults cargo when nothing would read the answer.
+fn preserve_toolchain_paths(cmd: &mut Command) {
+    let Some(real_home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    for (var, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        if std::env::var_os(var).is_none() {
+            cmd.env(var, real_home.join(dir));
+        }
+    }
+}
+
+/// Run the real CLI in `dir` with a hermetic environment.
+///
+/// `HOME` points at a scratch directory and every `BINSTORE_*` variable is
+/// cleared, so a developer's own `~/.config/binstore/credentials.toml` or a
+/// stray `BINSTORE_READ_TOKEN` cannot decide the result of a credential test.
+fn binstore(dir: &Path, args: &[&str]) -> Output {
+    binstore_with(dir, args, &[])
+}
+
+/// `binstore`, plus environment overrides applied last — for the tests whose
+/// subject *is* the environment.
+fn binstore_with(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let home = dir.join(".home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_binstore"));
+    preserve_toolchain_paths(&mut cmd);
+    cmd.current_dir(dir)
+        .args(args)
+        .env("HOME", &home)
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .env_remove("BINSTORE_ENDPOINT")
+        .env_remove("BINSTORE_READ_TOKEN")
+        .env_remove("BINSTORE_ADMIN_USER")
+        .env_remove("BINSTORE_ADMIN_PASSWORD")
+        .env_remove("BINSTORE_TLS_SKIP_VERIFY")
+        .env_remove("BINSTORE_CONFIG");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("the binstore binary must be built")
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().expect("the process must exit normally")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn write(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, body).unwrap();
+}
+
+/// A client config for one endpoint, in the `key=value` format the machine
+/// tier uses. Carries admin credentials because `publish` uploads.
+fn client_config(dir: &Path, endpoint: &str) -> String {
+    let p = dir.join("client.conf");
+    write(
+        &p,
+        &format!(
+            "endpoint='{endpoint}'\nread_token='{READ_TOKEN}'\n\
+             admin_user='admin'\nadmin_password='{ADMIN_PASS}'\n"
+        ),
+    );
+    p.display().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_dry_run_resolves_coordinates_and_uploads_nothing() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            r#"
+endpoint = "{}"
+
+[[artifact]]
+group = "tools"
+name = "tlsproxy"
+version = "5.0.1"
+"#,
+            s.base
+        ),
+    );
+    write(&dir.path().join("payload"), "some bytes");
+
+    let out = binstore(dir.path(), &["publish", "--dry-run", "payload"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let said = stdout(&out);
+    for part in ["tools/tlsproxy", "5.0.1", "amd64", "payload"] {
+        assert!(said.contains(part), "resolved coordinates must be printed: {said}");
+    }
+    assert!(
+        s.builds().await.is_empty(),
+        "--dry-run must upload nothing at all"
+    );
+}
+
+/// Publishing a binary someone else built must not require a Rust toolchain.
+/// Requiring `cargo metadata` to succeed made cargo simply not being on PATH
+/// (`CargoError::Spawn`) fatal, even with the binary supplied and the manifest
+/// naming both the artifact and its version — a run where cargo's answer is
+/// never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_needs_no_cargo_when_the_manifest_supplies_everything() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("payload"), "prebuilt bytes");
+    let no_cargo = [("PATH", "/usr/bin:/bin")];
+
+    let out = binstore_with(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "payload",
+        ],
+        &no_cargo,
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("published 5.0.1.1"), "{}", stdout(&out));
+    assert_eq!(s.builds().await.len(), 1);
+
+    // But when the version can only come from the package, cargo's absence is
+    // a real failure and must be reported as one.
+    write(
+        &dir.path().join("noversion.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\n",
+            s.base
+        ),
+    );
+    let out = binstore_with(
+        dir.path(),
+        &["publish", "--dry-run", "--manifest", "noversion.toml", "payload"],
+        &no_cargo,
+    );
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("cargo"),
+        "the operator must be told cargo is why: {}",
+        stderr(&out)
+    );
+}
+
+/// The environment tier is bound to `BINSTORE_ENDPOINT` like every other tier
+/// is bound to its own endpoint. A CI runner that exports only a token must not
+/// hand it to whatever host the committed manifest names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn env_credentials_need_binstore_endpoint_to_be_used() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("payload"), "ci bytes");
+
+    let unbound = binstore_with(
+        dir.path(),
+        &["publish", "payload"],
+        &[("BINSTORE_ADMIN_USER", "admin"), ("BINSTORE_ADMIN_PASSWORD", ADMIN_PASS)],
+    );
+    assert_eq!(code(&unbound), 50, "{}", stdout(&unbound));
+    assert!(
+        stderr(&unbound).contains("BINSTORE_ENDPOINT"),
+        "the error must say what binds the environment: {}",
+        stderr(&unbound)
+    );
+    assert!(
+        s.builds().await.is_empty(),
+        "unbound environment credentials must reach no endpoint at all"
+    );
+
+    let bound = binstore_with(
+        dir.path(),
+        &["publish", "payload"],
+        &[
+            ("BINSTORE_ENDPOINT", &s.base),
+            ("BINSTORE_ADMIN_USER", "admin"),
+            ("BINSTORE_ADMIN_PASSWORD", ADMIN_PASS),
+        ],
+    );
+    assert_eq!(code(&bound), 0, "{}", stderr(&bound));
+    assert_eq!(s.builds().await.len(), 1, "naming the endpoint makes CI work");
+}
+
+/// A failed compile must stop the publish, not upload whatever binary happens
+/// to be lying in `target/` from the last successful build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_aborts_before_uploading_when_cargo_build_fails() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("Cargo.toml"),
+        "[package]\nname = \"tlsproxy\"\nversion = \"5.0.1\"\nedition = \"2021\"\n",
+    );
+    write(&dir.path().join("src/main.rs"), "fn main() { this is not rust }\n");
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!("endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\n", s.base),
+    );
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &client_config(dir.path(), &s.base), "publish"],
+    );
+    assert_eq!(code(&out), 50, "a local failure exits 50: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("cargo build failed"),
+        "the operator must be told the build is why: {}",
+        stderr(&out)
+    );
+    assert!(
+        s.builds().await.is_empty(),
+        "nothing may reach the store when the build failed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_uploads_and_names_the_build_it_created() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("payload"), "real bytes");
+
+    let out = binstore(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "payload",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("published 5.0.1.1"), "{}", stdout(&out));
+
+    let builds = s.builds().await;
+    assert_eq!(builds.len(), 1, "exactly one build should exist: {builds:?}");
+    assert_eq!(builds[0]["version"], "5.0.1");
+    assert_eq!(builds[0]["seq"], 1);
+    assert_eq!(builds[0]["size"], "real bytes".len());
+}
+
+/// The credential rule, end to end: `binstore.toml` is committed, so a manifest
+/// naming a different endpoint than the machine's config must not be handed the
+/// machine's credentials — it must fail, naming both endpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_refuses_a_manifest_endpoint_the_config_was_not_issued_for() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("payload"), "real bytes");
+    // A config issued for somewhere else entirely.
+    let config = client_config(dir.path(), "https://elsewhere.internal:8080");
+
+    let out = binstore(dir.path(), &["--config", &config, "publish", "payload"]);
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("no credentials for"), "{err}");
+    assert!(
+        err.contains("https://elsewhere.internal:8080"),
+        "the error must name the endpoint the config is actually for: {err}"
+    );
+    assert!(
+        !err.contains(READ_TOKEN),
+        "and must not print the token itself: {err}"
+    );
+    assert!(
+        s.builds().await.is_empty(),
+        "nothing may be uploaded to an endpoint we hold no credentials for"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_installs_the_good_entry_and_still_reports_the_bad_one() {
+    let s = server().await;
+    s.push("5.0.1", "installed bytes").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    let good = dir.path().join("bin/tlsproxy");
+    let bad = dir.path().join("bin/broken");
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            r#"
+endpoint = "{base}"
+
+# Sorted first on purpose: a per-entry failure must not stop what follows.
+[[artifact]]
+group = "tools"
+name = "broken"
+arch = "not/an/arch"
+install = "{bad}"
+
+[[artifact]]
+group = "tools"
+name = "tlsproxy"
+arch = "amd64"
+install = "{good}"
+"#,
+            base = s.base,
+            bad = bad.display(),
+            good = good.display(),
+        ),
+    );
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &client_config(dir.path(), &s.base), "sync"],
+    );
+    assert_eq!(
+        code(&out),
+        50,
+        "the aggregate code must report the worst failure: {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("broken"),
+        "the failing entry must be named: {}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&good).unwrap(),
+        "installed bytes",
+        "a partly updated machine beats one that stopped at the first artifact"
+    );
+    assert!(!bad.exists(), "the malformed entry installed nothing");
+}
+
+/// `update` replaces the binary and then writes the sidecar, so it needs the
+/// same pre-flight `get` and `sync` have: a `source` the sidecar writer will
+/// refuse must fail before anything is installed, and say why. Without the
+/// check the run gets as far as the network and reports whatever the mangled
+/// URL happened to produce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_validates_the_sidecar_source_before_touching_the_binary() {
+    let s = server().await;
+    s.push("5.0.1", "installed bytes").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    let installed = dir.path().join("bin/tlsproxy");
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{base}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\narch = \"amd64\"\ninstall = \"{p}\"\n",
+            base = s.base,
+            p = installed.display(),
+        ),
+    );
+    let good = binstore(
+        dir.path(),
+        &["--config", &client_config(dir.path(), &s.base), "sync"],
+    );
+    assert_eq!(code(&good), 10, "{}", stderr(&good));
+
+    // A hand-written config — `gen-client-config` refuses this endpoint, but
+    // nothing stops an operator writing the file themselves.
+    let hostile = dir.path().join("hostile.conf");
+    write(
+        &hostile,
+        &format!("endpoint='{}/$(touch PWNED)'\nread_token='{READ_TOKEN}'\n", s.base),
+    );
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &hostile.display().to_string(), "update", &installed.display().to_string()],
+    );
+    assert_eq!(code(&out), 50, "a local refusal, not a network round trip: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("source"),
+        "the error must name the field it refused: {}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&installed).unwrap(),
+        "installed bytes",
+        "nothing may be installed when the sidecar could not be written"
+    );
+    assert!(!dir.path().join("PWNED").exists());
+}
+
+/// Regression for the sidecar handling fixed in 28dc878: only a genuinely
+/// *absent* sidecar is a first install. A present-but-malformed one used to
+/// fall into the same branch, so `decide` never ran — and with the pin's
+/// target now older than what is installed, that is a silent downgrade
+/// reported as an ordinary update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_refuses_a_corrupt_sidecar_instead_of_treating_it_as_a_first_install() {
+    let s = server().await;
+    s.push("5.0.0", "old bytes").await;
+    s.push("5.0.1", "new bytes").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    let installed = dir.path().join("bin/tlsproxy");
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{base}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\narch = \"amd64\"\ninstall = \"{p}\"\n",
+            base = s.base,
+            p = installed.display(),
+        ),
+    );
+    let config = client_config(dir.path(), &s.base);
+
+    let first = binstore(dir.path(), &["--config", &config, "sync"]);
+    assert_eq!(code(&first), 10, "{}", stderr(&first));
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), "new bytes");
+
+    // Now the two conditions that used to combine into a downgrade: the
+    // sidecar is unreadable, and the pin's newest build is older than what is
+    // on disk.
+    write(
+        &binstore::client::sidecar_path(&installed),
+        "this file was truncated by a full disk\n",
+    );
+    s.yank("5.0.1", 1).await;
+
+    let out = binstore(dir.path(), &["--config", &config, "sync"]);
+    assert_eq!(
+        code(&out),
+        50,
+        "a corrupt sidecar is a local error, not a first install: {}",
+        stdout(&out)
+    );
+    assert!(
+        stderr(&out).contains("sidecar"),
+        "the error must point at the sidecar: {}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&installed).unwrap(),
+        "new bytes",
+        "the installed binary must not be silently replaced with an older build"
+    );
+}

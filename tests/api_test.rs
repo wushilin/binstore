@@ -23,11 +23,17 @@ struct Server {
 }
 
 async fn server() -> Server {
+    server_with_retention(RetentionConfig::default()).await
+}
+
+/// Like `server()`, but lets a test pick retention numbers small enough to
+/// actually trigger — `RetentionConfig::default()` keeps 20 builds per
+/// version, so a test pushing a handful of builds against it would exercise
+/// nothing.
+async fn server_with_retention(retention: RetentionConfig) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let os: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
-    let store = Store::open(os, "localtest", RetentionConfig::default())
-        .await
-        .unwrap();
+    let store = Store::open(os, "localtest", retention).await.unwrap();
 
     let auth = AuthConfig {
         read_token: READ_TOKEN.into(),
@@ -87,6 +93,63 @@ impl Server {
             .unwrap();
         assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
         resp.json().await.unwrap()
+    }
+
+    /// Push to arbitrary coordinates, unlike `push` which is pinned to
+    /// tools/tlsproxy/amd64 for tests that don't care about grouping. Takes
+    /// anything reqwest can turn into a body, so a borrowed `Vec<u8>` works as
+    /// well as a `&'static str`.
+    async fn push_at(
+        &self,
+        group: &str,
+        name: &str,
+        arch: &str,
+        version: &str,
+        body: impl Into<reqwest::Body>,
+    ) -> serde_json::Value {
+        let resp = self
+            .admin(
+                reqwest::Method::POST,
+                &format!("/api/v1/artifacts/{group}/{name}/{arch}/{version}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
+        resp.json().await.unwrap()
+    }
+
+    /// GET a UI page as the signed-in admin. The client's cookie jar keeps the
+    /// session from `/ui/login`, so nothing else needs to pass a cookie by hand.
+    async fn ui_get(&self, path: &str) -> String {
+        let login = self
+            .http
+            .post(self.url("/ui/login"))
+            .form(&[("username", "admin"), ("password", ADMIN_PASS)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 303, "admin login should succeed");
+
+        let resp = self.http.get(self.url(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "GET {path}");
+        resp.text().await.unwrap()
+    }
+
+    /// Yank a build via the real API route (confirmed against `set_yank` in
+    /// `src/api.rs`: `POST .../{seq}/yank` with a `{"value": bool}` body).
+    async fn yank(&self, group: &str, name: &str, arch: &str, version: &str, seq: u64) {
+        let resp = self
+            .admin(
+                reqwest::Method::POST,
+                &format!("/api/v1/artifacts/{group}/{name}/{arch}/{version}/{seq}/yank"),
+            )
+            .json(&serde_json::json!({"value": true}))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "yank failed: {:?}", resp.status());
     }
 }
 
@@ -750,4 +813,279 @@ async fn builds_page_leads_with_build_time_and_trails_with_seq() {
     );
     // Builds are immutable: there must be no edit affordance.
     assert!(!page.to_lowercase().contains(">edit<"));
+}
+
+#[tokio::test]
+async fn index_lists_one_row_per_artifact_not_per_arch() {
+    let s = server().await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "a").await;
+    s.push_at("tools", "tlsproxy", "arm64", "5.0.1", "b").await;
+    let html = s.ui_get("/").await;
+
+    let rows = html.matches("<tr").count() - 1; // minus the header row
+    assert_eq!(rows, 1, "two arches of one artifact are one row, not two");
+    assert!(
+        html.contains("amd64") && html.contains("arm64"),
+        "both arches are chips"
+    );
+}
+
+#[tokio::test]
+async fn index_filters_by_query() {
+    let s = server().await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "a").await;
+    s.push_at("tools", "otherthing", "amd64", "1.0.0", "b").await;
+
+    let all = s.ui_get("/").await;
+    assert!(all.contains("tlsproxy") && all.contains("otherthing"));
+
+    let filtered = s.ui_get("/?q=tlsp").await;
+    assert!(filtered.contains("tlsproxy"));
+    assert!(!filtered.contains("otherthing"), "q must exclude non-matches");
+}
+
+#[tokio::test]
+async fn sizes_are_human_readable_not_raw_bytes() {
+    let s = server().await;
+    let big = vec![0u8; 1_500_000];
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", big).await;
+    let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    assert!(html.contains("1.4 MB"), "expected a human size, got:\n{html}");
+    assert!(!html.contains("1500000"), "raw byte counts are not for reading");
+}
+
+#[tokio::test]
+async fn artifact_page_lists_every_version_not_just_the_newest() {
+    let s = server().await;
+    s.push("5.0.0", "a").await;
+    s.push("5.0.1", "b").await;
+    s.push("5.0.2", "c").await;
+
+    let html = s.ui_get("/a/tools/tlsproxy").await;
+    for v in ["5.0.0", "5.0.1", "5.0.2"] {
+        assert!(html.contains(v), "older versions must be reachable; missing {v}");
+    }
+}
+
+#[tokio::test]
+async fn the_serving_build_is_marked_and_a_yanked_one_never_is() {
+    let s = server().await;
+    s.push("5.0.1", "one").await; // seq 1
+    s.push("5.0.1", "two").await; // seq 2
+    s.yank("tools", "tlsproxy", "amd64", "5.0.1", 2).await;
+
+    let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+
+    // Split on the literal opening of a classed row rather than bare "<tr":
+    // the page's own <style> block spells out `tr.is-live`/`tr.is-dead` as CSS
+    // selectors, so a plain "<tr" split would count that text as a row too.
+    let live_rows: Vec<&str> = html.split(r#"<tr class="#).filter(|r| r.starts_with("\"is-live")).collect();
+    assert_eq!(live_rows.len(), 1, "exactly one build serves a pin");
+    assert!(
+        live_rows[0].contains("5.0.1.1"),
+        "yanking build 2 must move serving to build 1, got:\n{}",
+        live_rows[0]
+    );
+
+    let dead_rows: Vec<&str> = html.split(r#"<tr class="#).filter(|r| r.starts_with("\"is-dead")).collect();
+    assert_eq!(dead_rows.len(), 1);
+    assert!(dead_rows[0].contains("5.0.1.2"));
+}
+
+#[tokio::test]
+async fn a_build_page_offers_a_copyable_install_command() {
+    let s = server().await;
+    s.push("5.0.1", "x").await;
+    let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    assert!(html.contains("data-copy="), "copy buttons are the point of the page");
+    assert!(html.contains("binstore get"), "the command must be ready to paste");
+}
+
+/// The index's serving cell for one arch: from that arch's chip to the end of
+/// the `<div>` wrapping it.
+///
+/// Four independent `contains()` calls over the whole page cannot tell "amd64
+/// serves 5.0.1.1" from "the page mentions amd64 somewhere and 5.0.1.1
+/// somewhere else" — a page that paired every arch with the wrong build would
+/// pass, and `"amd64"` is free anyway because the upload form hardcodes it.
+fn index_serving_cell<'a>(html: &'a str, arch: &str) -> &'a str {
+    let open = format!(r#"<div><span class="chip arch">{arch}</span>"#);
+    let start = html
+        .find(&open)
+        .unwrap_or_else(|| panic!("no serving cell for {arch} in:\n{html}"));
+    let rest = &html[start + open.len()..];
+    &rest[..rest.find("</div>").expect("unterminated serving cell")]
+}
+
+#[tokio::test]
+async fn index_serving_cell_pairs_each_arch_with_its_own_build() {
+    // seq is only comparable within one (group, name, arch, version); sorting
+    // builds across arches together and rendering `full_id()` with no arch
+    // silently presents one arch's build as if it were the whole artifact's.
+    let s = server().await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "a").await;
+    s.push_at("tools", "tlsproxy", "arm64", "5.0.2", "b").await;
+
+    let html = s.ui_get("/").await;
+    let amd = index_serving_cell(&html, "amd64");
+    let arm = index_serving_cell(&html, "arm64");
+
+    assert!(amd.contains("5.0.1.1"), "amd64's cell must name its own build: {amd}");
+    assert!(
+        !amd.contains("5.0.2.1"),
+        "amd64's cell must not carry arm64's build: {amd}"
+    );
+    assert!(arm.contains("5.0.2.1"), "arm64's cell must name its own build: {arm}");
+    assert!(
+        !arm.contains("5.0.1.1"),
+        "arm64's cell must not carry amd64's build: {arm}"
+    );
+}
+
+/// Spec §6.2: the badge has to say, in words, which of the two claims it is
+/// making. `serving 5.0.0` is "what a client pinned to 5.0.0 gets"; only
+/// `serving *` is "what my machines pull". The page used to compute its live
+/// row from its own version pin, so the newest 5.0.0 build was marked exactly
+/// as the newest 5.0.1 build — an operator reading that yanks the wrong one.
+#[tokio::test]
+async fn a_superseded_versions_newest_build_never_claims_to_be_what_machines_pull() {
+    let s = server().await;
+    s.push("5.0.0", "old").await;
+    s.push("5.0.1", "new").await;
+
+    let old = s.ui_get("/a/tools/tlsproxy/amd64/5.0.0").await;
+    let row = build_row(&old, "5.0.0.1");
+    assert!(
+        row.contains("serving 5.0.0"),
+        "it is still what a client pinned to 5.0.0 receives: {row}"
+    );
+    assert!(
+        !row.contains("serving *"),
+        "5.0.1 exists, so nothing here is what an unpinned client receives: {row}"
+    );
+    assert!(
+        !row.contains("is-live"),
+        "the filled rail means 'what machines pull' everywhere else in this UI: {row}"
+    );
+
+    let new = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    let row = build_row(&new, "5.0.1.1");
+    assert!(row.contains("serving 5.0.1"), "{row}");
+    assert!(row.contains("serving *"), "this is the arch-wide winner: {row}");
+    assert!(
+        row.contains(r#"aria-label="what an unpinned amd64 client receives""#),
+        "a coloured dot says nothing to a screen reader: {row}"
+    );
+}
+
+/// The same two badges, with the same meaning, on the artifact page.
+#[tokio::test]
+async fn the_artifact_page_distinguishes_the_two_serving_claims() {
+    let s = server().await;
+    s.push("5.0.0", "old").await;
+    s.push("5.0.1", "new").await;
+
+    let html = s.ui_get("/a/tools/tlsproxy").await;
+    let rows: Vec<&str> = html.split("<tr").collect();
+    let row_for = |v: &str| {
+        rows.iter()
+            .find(|r| r.contains(&format!("{v}.1")))
+            .unwrap_or_else(|| panic!("no row for {v} in:\n{html}"))
+            .to_string()
+    };
+    let old = row_for("5.0.0");
+    assert!(old.contains("serving 5.0.0"), "{old}");
+    assert!(!old.contains("serving *"), "5.0.1 supersedes it: {old}");
+    let new = row_for("5.0.1");
+    assert!(new.contains("serving 5.0.1") && new.contains("serving *"), "{new}");
+}
+
+/// A yanked build is what an unpinned client stops receiving, so the badge has
+/// to move with the yank rather than stay on the newest row.
+#[tokio::test]
+async fn yanking_the_arch_winner_moves_the_unpinned_badge_to_the_next_build() {
+    let s = server().await;
+    s.push("5.0.0", "old").await;
+    s.push("5.0.1", "new").await;
+    s.yank("tools", "tlsproxy", "amd64", "5.0.1", 1).await;
+
+    let old = s.ui_get("/a/tools/tlsproxy/amd64/5.0.0").await;
+    let row = build_row(&old, "5.0.0.1");
+    assert!(
+        row.contains("serving *"),
+        "with 5.0.1 yanked, 5.0.0.1 is what an unpinned client receives: {row}"
+    );
+
+    let new = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    let row = build_row(&new, "5.0.1.1");
+    assert!(!row.contains("serving"), "a yanked build serves nothing: {row}");
+}
+
+/// One `<tr>` of a build table, found by the build id it carries.
+fn build_row<'a>(html: &'a str, full_id: &str) -> &'a str {
+    html.split("<tr")
+        .find(|r| r.contains(&format!(r#"class="mono id">{full_id}<"#)))
+        .unwrap_or_else(|| panic!("no row for build {full_id} in:\n{html}"))
+}
+
+#[tokio::test]
+async fn the_prune_preview_destroys_nothing() {
+    // `Store::push` calls `prune_version` with `dry_run = false` after every
+    // push, so simply pushing more than `keep_per_version` builds of one
+    // version never leaves anything extra for `prune_all` to find — the store
+    // already deleted the excess in real time as each push landed. The only
+    // way a build ends up genuinely "doomed but not yet gone" is to be
+    // protected (exempt from that push-time prune) while later builds
+    // accumulate past it, then unprotected afterwards with no further push to
+    // trigger cleanup — exactly the situation a manual prune run exists for.
+    let s = server_with_retention(RetentionConfig {
+        keep_per_version: 2,
+        sweep_grace_secs: 3600,
+    })
+    .await;
+
+    let first = s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "1").await;
+    let seq1 = first["build"]["seq"].as_u64().unwrap();
+    let set_protected = |value: bool| {
+        s.admin(
+            reqwest::Method::POST,
+            &format!("/api/v1/artifacts/tools/tlsproxy/amd64/5.0.1/{seq1}/protect"),
+        )
+        .json(&serde_json::json!({"value": value}))
+        .send()
+    };
+    assert!(set_protected(true).await.unwrap().status().is_success());
+
+    // Non-protected builds now accumulate past keep=2; the push-time prune
+    // already deleted build 2 (the oldest excess) for real, leaving the
+    // protected build 1, plus 3 and 4.
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "2").await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "3").await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "4").await;
+
+    // Build 1 loses its exemption with no push to re-trigger cleanup, so it is
+    // now outside the keep-2 window but still sitting in the store.
+    assert!(set_protected(false).await.unwrap().status().is_success());
+
+    let html = s.ui_get("/prune").await;
+    assert!(html.contains("5.0.1.1"), "the preview must name what would go:\n{html}");
+
+    // A GET must not have deleted anything: builds 1, 3 and 4 are all still listed.
+    let after: Vec<serde_json::Value> = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/amd64/builds?pin=5.0.1",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 3, "a preview is a GET and must delete nothing");
+
+    assert!(
+        html.contains(r#"action="/ui/prune""#),
+        "the preview must offer the confirm that actually prunes"
+    );
 }

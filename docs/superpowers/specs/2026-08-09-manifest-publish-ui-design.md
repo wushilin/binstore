@@ -89,15 +89,45 @@ stay in sync between the two files and there are no profile names to mistype.
 Resolution order, first hit wins:
 
 1. `BINSTORE_ENDPOINT`, `BINSTORE_READ_TOKEN`, `BINSTORE_ADMIN_USER`,
-   `BINSTORE_ADMIN_PASSWORD` — for CI, where no file should exist
-2. `--client-config <path>` — the existing `client.conf` format, unchanged
+   `BINSTORE_ADMIN_PASSWORD` — for CI, where no file should exist.
+   `BINSTORE_ENDPOINT` is **required** for this tier and must name the endpoint
+   being resolved; without it the environment carries credentials bound to
+   nothing
+2. `--config <path>` — the existing `client.conf` format, unchanged — when one
+   was named on the command line
 3. `~/.config/binstore/credentials.toml`, matched on the manifest's endpoint
 4. `/etc/binstore/config` — machine-wide, so servers pulling on restart need no
-   new file
+   new file. Consulted here only when `--config` was not given; naming it with
+   `--config` makes it tier 2 instead, not both.
+
+Every tier is matched on the endpoint it declares — the environment through
+`BINSTORE_ENDPOINT`, the files through their own `endpoint` key. A source for
+endpoint A is a miss for a manifest naming endpoint B, never a hit: the manifest
+is committed and repo-controlled, so without that rule cloning a repository — or
+merging a one-line pull request that edits `endpoint =` — would send the
+machine's own credentials to a host of the author's choosing.
+
+The environment is no exception, and is if anything the tier that needs the rule
+most: it exists for CI, which is exactly where the manifest is most likely to be
+attacker-influenced. A runner exporting `BINSTORE_READ_TOKEN` alone
+authenticates nothing. Requiring `BINSTORE_ENDPOINT` costs CI nothing, because
+setting it is already how CI overrides the manifest's endpoint.
+
+A tier that carries neither a `read_token` nor a complete `admin_user` +
+`admin_password` pair is a miss as well. `/etc/binstore/config` needs only
+`endpoint` to parse, and treating such a file as a hit shadowed a working
+per-user credentials file and sent the request with no `Authorization` header
+at all.
 
 A credentials file readable by group or other produces a warning on stderr, not a
 failure. Refusing outright would strand a deploy over a permission bit, which is a
 worse outcome than a warning nobody reads.
+
+`tls_skip_verify` is one definition everywhere it is read — `1` or `true`, case
+insensitive — in the client config, in the credentials file, in `BINSTORE_TLS_SKIP_VERIFY`
+and in `assets/client.sh`. Two shipped clients read the same key out of the same
+file, so a second spelling of "yes" meant one of them verifying a certificate the
+other skipped.
 
 ### 3.2 Field resolution
 

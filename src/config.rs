@@ -166,6 +166,17 @@ pub fn parse_kv(text: &str) -> BTreeMap<String, String> {
     map
 }
 
+/// The one definition of a truthy `key=value` (or environment) flag.
+///
+/// `1` or `true`, case-insensitively; anything else, including unset or
+/// garbled, is false. There is exactly one of these because `tls_skip_verify`
+/// is read out of the same file by three readers — this parser, the credential
+/// resolver, and `assets/client.sh` — and three spellings of "yes" meant one
+/// client verifying a certificate another skips.
+pub fn flag_is_true(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s == "1" || s.eq_ignore_ascii_case("true"))
+}
+
 /// Render `key=value` lines in the order given.
 pub fn render_kv(pairs: &[(&str, String)]) -> String {
     let mut out = String::new();
@@ -209,10 +220,7 @@ impl ClientConfig {
         Ok(ClientConfig {
             endpoint,
             read_token: kv.get("read_token").cloned().filter(|s| !s.is_empty()),
-            tls_skip_verify: matches!(
-                kv.get("tls_skip_verify").map(String::as_str),
-                Some("true" | "1" | "yes")
-            ),
+            tls_skip_verify: flag_is_true(kv.get("tls_skip_verify").map(String::as_str)),
             admin_user: kv.get("admin_user").cloned().filter(|s| !s.is_empty()),
             admin_password: kv.get("admin_password").cloned().filter(|s| !s.is_empty()),
         })
@@ -239,6 +247,27 @@ pub struct Sidecar {
     pub size: u64,
     pub pin: Pin,
     pub source: String,
+}
+
+/// Characters a POSIX shell treats specially. `assets/client.sh`'s
+/// `cmd_update` sources a sidecar directly (`. "$meta"`), same as it does the
+/// client config, so any field that can carry one of these is exposed to the
+/// same class of corruption/expansion bug `generate::client_config` guards
+/// against with single-quoting. Every `Sidecar` field except `source` is
+/// `Ident`/`Version`/`Pin`-validated, a server-computed hex digest, or an
+/// integer, and provably cannot contain any of these; `source` is a plain
+/// `String` copied verbatim from the caller's own configured endpoint
+/// (`ClientConfig`'s `endpoint`, or a project manifest's `endpoint`), so it
+/// is the one field this actually needs to check.
+///
+/// Public and the only copy: `generate` validates the endpoints it writes
+/// against this same predicate, so no generator can mint a value that later
+/// makes `Sidecar::write` fail. Two lists would drift, and the drift was the
+/// bug — `gen-client-config` accepted `https://x/$(touch PWNED)` as an
+/// endpoint, and `assets/client.sh` wrote it unquoted into a sidecar it then
+/// sourced.
+pub fn shell_unsafe(v: &str) -> bool {
+    v.contains(|c: char| c.is_whitespace() || "$`\"'\\;&|<>()".contains(c))
 }
 
 impl Sidecar {
@@ -331,7 +360,30 @@ impl Sidecar {
         Sidecar::parse(&text, path)
     }
 
+    /// The check `write` performs on `source`, callable before anything has
+    /// been installed.
+    ///
+    /// `source` is the one field not restricted to a safe charset by
+    /// construction (see `shell_unsafe`). Discovering it at write time is too
+    /// late: the binary is already on disk by then, and a binary with no
+    /// sidecar is the one state neither command can leave — `update` says to
+    /// run `get`, and `get` fails the same way every time.
+    pub fn check_source(source: &str, path: &Path) -> Result<(), ConfigError> {
+        if shell_unsafe(source) {
+            return Err(ConfigError::Invalid {
+                path: path.into(),
+                key: "source",
+                reason: format!(
+                    "{source:?} contains a character a POSIX shell treats specially; \
+                     assets/client.sh sources this file directly with `. \"$meta\"`"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     pub fn write(&self, path: &Path) -> Result<(), ConfigError> {
+        Sidecar::check_source(&self.source, path)?;
         std::fs::write(path, self.render()).map_err(|source| ConfigError::Io {
             path: path.into(),
             source,
@@ -369,7 +421,9 @@ mod tests {
     #[test]
     fn sidecar_is_shell_sourceable() {
         // Every line must be a bare key=value with no spaces around '=' and no
-        // shell metacharacters, so `source tlsproxy.meta` works.
+        // shell metacharacters, so `. tlsproxy.meta` works. Uses the same
+        // `shell_unsafe` check `Sidecar::write` enforces on `source`, so this
+        // test and that guard cannot silently drift apart.
         for line in sidecar().render().lines() {
             let (k, v) = line.split_once('=').expect("every line is key=value");
             assert!(!k.contains(' '), "key {k:?} has a space");
@@ -378,11 +432,96 @@ mod tests {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 "key {k:?} is not a valid shell identifier"
             );
-            assert!(
-                !v.contains(|c: char| c.is_whitespace() || "$`\"'\\;&|<>()".contains(c)),
-                "value {v:?} needs quoting"
-            );
+            assert!(!shell_unsafe(v), "value {v:?} needs quoting");
         }
+    }
+
+    /// `group`/`name`/`arch` are `Ident`-validated, `version`/`pin` parse
+    /// from a restricted grammar, `sha256`/`md5` are server-computed hex
+    /// digests, and `build`/`build_time_ms`/`size` are integers — none of
+    /// those can carry a shell metacharacter. `source` is a plain `String`
+    /// copied from the caller's own configured endpoint, so it is the one
+    /// field that must be checked at write time rather than assumed safe.
+    #[test]
+    fn write_refuses_a_source_a_real_shell_would_expand() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.meta");
+        let mut s = sidecar();
+        s.source = "https://x/$(whoami)".into();
+        let err = s.write(&p).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid { .. }), "{err}");
+        assert!(err.to_string().contains("source"), "{err}");
+        assert!(!p.exists(), "a refused sidecar must not be written at all");
+    }
+
+    /// The other client writes sidecars too. `assets/client.sh`'s
+    /// `write_sidecar` emitted every value bare, so an endpoint containing
+    /// `$(...)` produced a sidecar that `cmd_update`'s own `. "$meta"` then
+    /// executed — and that the Rust writer would have refused outright.
+    ///
+    /// Runs the real function out of the shipped script (the same bytes
+    /// `api.rs` serves via `include_str!`) rather than a copy of it, so this
+    /// cannot pass against a version of the script that no longer quotes.
+    #[test]
+    fn the_shell_clients_sidecar_is_literal_and_parses_back() {
+        let script = include_str!("../assets/client.sh");
+        let start = script
+            .find("write_sidecar() {")
+            .expect("assets/client.sh must define write_sidecar");
+        let rest = &script[start..];
+        let func = &rest[..rest.find("\n}\n").expect("unterminated function") + 3];
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("tlsproxy");
+        let hostile = "https://x/$(touch PWNED)`id`";
+        let harness = format!(
+            "set -eu\n\
+             die() {{ echo \"$2\" >&2; exit \"$1\"; }}\n\
+             endpoint='{hostile}'\n\
+             r_group=tools; r_name=tlsproxy; r_arch=amd64; r_version=5.0.1; r_build=131\n\
+             r_build_time=2026-08-09T12:00:00Z; r_build_time_ms=1786312987412\n\
+             r_sha256=abc123; r_md5=def456; r_size=31457280\n\
+             {func}\n\
+             write_sidecar '{dest}' 5.0\n\
+             . '{dest}.meta'\n\
+             printf %s \"$source\"\n",
+            dest = dest.display(),
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&harness)
+            .current_dir(dir.path())
+            .output()
+            .expect("sh must be on PATH to run this check");
+        assert!(
+            out.status.success(),
+            "the shell client's own sidecar failed to source: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            hostile,
+            "a real shell expanded the sidecar's source"
+        );
+        assert!(
+            !dir.path().join("PWNED").exists(),
+            "writing or sourcing the sidecar executed the endpoint's command substitution"
+        );
+
+        let meta = Sidecar::path_for(&dest);
+        let parsed = Sidecar::parse(&std::fs::read_to_string(&meta).unwrap(), &meta).unwrap();
+        assert_eq!(parsed.source, hostile, "the Rust reader must agree byte-for-byte");
+        assert_eq!(parsed.build, 131);
+        assert_eq!(parsed.pin.to_string(), "5.0");
+        assert_eq!(parsed.version.to_string(), "5.0.1");
+    }
+
+    #[test]
+    fn write_accepts_an_ordinary_endpoint_as_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.meta");
+        sidecar().write(&p).unwrap();
+        assert!(p.exists());
     }
 
     #[test]
@@ -406,6 +545,40 @@ mod tests {
         assert_eq!(kv.get("endpoint").unwrap(), "https://x");
         assert_eq!(kv.get("read_token").unwrap(), "abc");
         assert_eq!(kv.get("n").unwrap(), "1");
+    }
+
+    /// One definition, three readers. `ClientConfig` used to accept `yes` as
+    /// well and to compare case-sensitively, while the credential resolver
+    /// accepted `1|true` case-insensitively and `assets/client.sh` accepted
+    /// only `true` — two shipped clients reading the same file and disagreeing
+    /// about whether to verify a certificate.
+    #[test]
+    fn tls_skip_verify_has_exactly_one_spelling() {
+        for yes in ["1", "true", "TRUE", "True"] {
+            assert!(flag_is_true(Some(yes)), "{yes:?} must be true");
+        }
+        for no in ["0", "yes", "on", "false", "", "truthy"] {
+            assert!(!flag_is_true(Some(no)), "{no:?} must be false");
+        }
+        assert!(!flag_is_true(None), "unset must never skip verification");
+    }
+
+    #[test]
+    fn client_config_reads_tls_skip_verify_with_that_one_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |line: &str| {
+            let p = dir.path().join("config");
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, format!("endpoint=https://x\n{line}\n")).unwrap();
+            ClientConfig::load(&p).unwrap().tls_skip_verify
+        };
+        assert!(load("tls_skip_verify=TRUE"), "the flag is case-insensitive");
+        assert!(load("tls_skip_verify=1"));
+        assert!(
+            !load("tls_skip_verify=yes"),
+            "`yes` was accepted here and nowhere else; one spelling only"
+        );
+        assert!(!load("# nothing"));
     }
 
     #[test]

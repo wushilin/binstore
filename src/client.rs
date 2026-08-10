@@ -404,9 +404,124 @@ pub fn decide(
     })
 }
 
+/// Install or update one artifact, reusing the same rules `update` applies.
+///
+/// Lives here rather than in `main` so it is reachable from an integration
+/// test: this is where a corrupt sidecar is told apart from an absent one, and
+/// that distinction is the difference between a first install and a silent
+/// downgrade.
+pub async fn sync_one(
+    client: &Client,
+    c: &Coords,
+    pin: &Pin,
+    target: &Path,
+    endpoint: &str,
+    dry_run: bool,
+) -> Result<UpdateOutcome> {
+    let build = client.resolve(c, pin).await?;
+    let meta_path = sidecar_path(target);
+
+    let sidecar = match Sidecar::read(&meta_path) {
+        Ok(s) => s,
+        // A genuinely absent sidecar is a first install: there is nothing to
+        // move backward from. Anything else — corrupt, truncated, missing a
+        // key, unreadable for permissions — must not be folded into that same
+        // case, or `decide` never runs and a bad sidecar next to a binary
+        // newer than the pin's target gets silently downgraded and reported
+        // as an ordinary update instead of refused.
+        Err(crate::config::ConfigError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            if dry_run {
+                return Ok(UpdateOutcome::Updated {
+                    from: "(absent)".into(),
+                    to: build.full_id(),
+                });
+            }
+            client.install(&build, target).await?;
+            Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
+                .write(&meta_path)
+                .map_err(|e| ClientError::Local(e.to_string()))?;
+            return Ok(UpdateOutcome::Updated {
+                from: "(absent)".into(),
+                to: build.full_id(),
+            });
+        }
+        Err(e) => {
+            return Err(ClientError::Local(format!(
+                "reading sidecar {}: {e}",
+                meta_path.display()
+            )));
+        }
+    };
+
+    let still_valid = client
+        .exists_unyanked(c, &sidecar.version, sidecar.build)
+        .await?;
+    let local = LocalState {
+        version: &sidecar.version,
+        seq: sidecar.build,
+        sha256: &sidecar.sha256,
+        still_valid,
+        matches_pin: pin.matches(&sidecar.version, sidecar.build),
+    };
+    let outcome = decide(local, &build)?;
+
+    if !dry_run && !matches!(outcome, UpdateOutcome::AlreadyCurrent { .. }) {
+        client.install(&build, target).await?;
+        Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
+            .write(&meta_path)
+            .map_err(|e| ClientError::Local(e.to_string()))?;
+    }
+    Ok(outcome)
+}
+
 /// Where the sidecar for a binary lives.
 pub fn sidecar_path(binary: &Path) -> PathBuf {
     Sidecar::path_for(binary)
+}
+
+/// One artifact's result during a sync.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SyncItem {
+    Ok(UpdateOutcome),
+    Failed(i32),
+}
+
+/// Collapse per-artifact results into one exit code, preserving the contract a
+/// deploy script already relies on.
+///
+/// A failure on one artifact does not stop the others, so the code has to say
+/// "something failed" without hiding that other things moved.
+pub fn aggregate(items: &[SyncItem]) -> i32 {
+    let worst_failure = items
+        .iter()
+        .filter_map(|i| match i {
+            SyncItem::Failed(c) => Some(*c),
+            SyncItem::Ok(_) => None,
+        })
+        .max();
+    if let Some(code) = worst_failure {
+        return code;
+    }
+    let outcomes = || {
+        items.iter().filter_map(|i| match i {
+            SyncItem::Ok(o) => Some(o),
+            SyncItem::Failed(_) => None,
+        })
+    };
+    if outcomes().any(|o| matches!(o, UpdateOutcome::RolledBack { .. })) {
+        return exit::ROLLED_BACK;
+    }
+    if outcomes().any(|o| {
+        matches!(
+            o,
+            UpdateOutcome::Updated { .. } | UpdateOutcome::Repinned { .. }
+        )
+    }) {
+        return exit::UPDATED;
+    }
+    exit::CURRENT
 }
 
 #[cfg(test)]
@@ -547,5 +662,58 @@ mod tests {
         let t = build("5.0.1", 129, "older");
         let err = decide(local(&v("5.0.1"), 130, "current"), &t).unwrap_err();
         assert_eq!(err.exit_code(), exit::REFUSED_BACKWARD);
+    }
+
+    fn upd() -> UpdateOutcome {
+        UpdateOutcome::Updated { from: "5.0.1.1".into(), to: "5.0.1.2".into() }
+    }
+    fn back() -> UpdateOutcome {
+        UpdateOutcome::RolledBack { from: "5.0.1.2".into(), to: "5.0.1.1".into() }
+    }
+    fn cur() -> UpdateOutcome {
+        UpdateOutcome::AlreadyCurrent { id: "5.0.1.1".into() }
+    }
+
+    #[test]
+    fn aggregate_is_zero_only_when_everything_was_current() {
+        assert_eq!(aggregate(&[]), 0);
+        assert_eq!(aggregate(&[SyncItem::Ok(cur()), SyncItem::Ok(cur())]), 0);
+    }
+
+    #[test]
+    fn aggregate_reports_a_change_so_the_deploy_script_restarts() {
+        assert_eq!(aggregate(&[SyncItem::Ok(cur()), SyncItem::Ok(upd())]), exit::UPDATED);
+    }
+
+    #[test]
+    fn a_rollback_outranks_an_update() {
+        assert_eq!(
+            aggregate(&[SyncItem::Ok(upd()), SyncItem::Ok(back())]),
+            exit::ROLLED_BACK,
+            "a rollback is the more alarming event and both mean restart"
+        );
+    }
+
+    #[test]
+    fn any_failure_outranks_every_success_and_the_worst_one_wins() {
+        let items = [
+            SyncItem::Ok(upd()),
+            SyncItem::Failed(exit::NETWORK),
+            SyncItem::Failed(exit::LOCAL),
+        ];
+        assert_eq!(
+            aggregate(&items),
+            exit::LOCAL,
+            "the numerically largest failure is the most actionable"
+        );
+    }
+
+    #[test]
+    fn a_repin_counts_as_an_ordinary_change() {
+        let items = [SyncItem::Ok(UpdateOutcome::Repinned {
+            from: "5.0.1.1".into(),
+            to: "6.0.0.1".into(),
+        })];
+        assert_eq!(aggregate(&items), exit::UPDATED);
     }
 }

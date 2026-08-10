@@ -41,7 +41,12 @@ load_config() {
     [ -n "${endpoint:-}" ] || die 50 "config $CONFIG has no endpoint"
     endpoint="${endpoint%/}"
     CURL="curl -sS --fail-with-body"
-    [ "${tls_skip_verify:-false}" = "true" ] && CURL="$CURL -k"
+    # Same definition as config::flag_is_true: 1 or true, any case. Both
+    # clients read this key out of the same file, so a narrower rule here
+    # meant this client verifying a certificate the Rust client skipped.
+    case "$(printf %s "${tls_skip_verify:-}" | tr 'A-Z' 'a-z')" in
+        1|true) CURL="$CURL -k" ;;
+    esac
     [ -n "${read_token:-}" ] && CURL="$CURL -H 'Authorization: Bearer $read_token'"
 }
 
@@ -132,21 +137,35 @@ install_build() {
     trap - EXIT
 }
 
+# A sidecar is sourced by `cmd_update` below with a real shell, exactly as the
+# config is, so every value is written single-quoted: POSIX `.` treats a
+# single-quoted string as fully literal, and the Rust client's parser strips
+# exactly one surrounding pair with no escape processing. Writing these bare
+# let an endpoint like https://x/$(id) reach `. "$meta"` as live shell syntax.
+#
+# A single quote is the one byte a single-quoted string cannot hold on either
+# side, so it is refused rather than written out mangled — the same rule
+# `generate::kv_safe` applies to the config file.
 write_sidecar() {
     _dest="$1"; _pin="$2"
+    for _v in "$endpoint" "$_pin"; do
+        case "$_v" in
+            *\'*) die 50 "value '$_v' contains a single quote, which a key=value sidecar cannot represent" ;;
+        esac
+    done
     cat > "$_dest.meta" <<EOF
-group=$r_group
-name=$r_name
-arch=$r_arch
-version=$r_version
-build=$r_build
-build_time=$r_build_time
-build_time_ms=$r_build_time_ms
-sha256=$r_sha256
-md5=$r_md5
-size=$r_size
-pin=$_pin
-source=$endpoint
+group='$r_group'
+name='$r_name'
+arch='$r_arch'
+version='$r_version'
+build='$r_build'
+build_time='$r_build_time'
+build_time_ms='$r_build_time_ms'
+sha256='$r_sha256'
+md5='$r_md5'
+size='$r_size'
+pin='$_pin'
+source='$endpoint'
 EOF
 }
 

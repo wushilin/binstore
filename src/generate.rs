@@ -34,6 +34,21 @@ pub enum GenError {
         "{field} cannot go in a key=value file: it contains a newline, carriage return, NUL byte, or single quote"
     )]
     Unrepresentable { field: &'static str },
+    /// An endpoint is not just stored — every download made through it copies
+    /// it verbatim into the installed binary's sidecar, which
+    /// `assets/client.sh` sources with a real shell. `config::shell_unsafe` is
+    /// the predicate `Sidecar::write` enforces there, so generating a value it
+    /// would refuse only defers the failure to the moment a machine has
+    /// already fetched the binary.
+    #[error(
+        "{field} {value:?} contains a character a POSIX shell treats specially; \
+         every sidecar written for this endpoint copies it verbatim, and \
+         assets/client.sh sources sidecars directly with `. \"$meta\"`"
+    )]
+    ShellUnsafe {
+        field: &'static str,
+        value: String,
+    },
 }
 
 /// 32 bytes from the OS RNG, hex-encoded — the same source sessions use. A
@@ -152,8 +167,26 @@ fn kv_safe(field: &'static str, value: &str) -> Result<(), GenError> {
     Ok(())
 }
 
+/// An endpoint has to clear the bar `Sidecar::write` will hold it to later.
+///
+/// Single-quoting keeps a `$` or a backtick literal inside the config file
+/// itself, but the endpoint does not stay there: it is copied into `source=`
+/// in every sidecar that endpoint's downloads write, and the shell client
+/// re-emits it. One predicate, `config::shell_unsafe`, decides for both, so
+/// the generator can never accept what the writer refuses.
+fn endpoint_safe(field: &'static str, value: &str) -> Result<(), GenError> {
+    if crate::config::shell_unsafe(value) {
+        return Err(GenError::ShellUnsafe {
+            field,
+            value: value.to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub fn client_config(o: &ClientOpts) -> Result<String, GenError> {
     kv_safe("endpoint", &o.endpoint)?;
+    endpoint_safe("endpoint", &o.endpoint)?;
     kv_safe("read_token", &o.read_token)?;
     if let Some(u) = &o.admin_user {
         kv_safe("admin_user", u)?;
@@ -187,7 +220,11 @@ pub fn client_config(o: &ClientOpts) -> Result<String, GenError> {
     Ok(s)
 }
 
-pub fn credentials(o: &CredOpts) -> String {
+pub fn credentials(o: &CredOpts) -> Result<String, GenError> {
+    // Same bar as everywhere else: this endpoint's only job is to match a
+    // manifest's, and a manifest endpoint that would be refused as a sidecar
+    // `source` can never be the right thing to match.
+    endpoint_safe("endpoint", &o.endpoint)?;
     let mut s = String::from(
         "# Per-user credentials, matched to a manifest by endpoint.\n\
          # Never commit this file. Mode 0600.\n\n[[store]]\n",
@@ -203,10 +240,15 @@ pub fn credentials(o: &CredOpts) -> String {
     if o.tls_skip_verify {
         s.push_str("tls_skip_verify = true\n");
     }
-    s
+    Ok(s)
 }
 
-pub fn project_manifest(o: &ManifestOpts) -> String {
+pub fn project_manifest(o: &ManifestOpts) -> Result<String, GenError> {
+    // `sync` writes this endpoint into every sidecar it creates, so it has to
+    // clear the same bar `Sidecar::write` will hold it to — otherwise the
+    // failure lands after the binary is installed and before its sidecar
+    // exists.
+    endpoint_safe("endpoint", &o.endpoint)?;
     let mut s = String::from(
         "# binstore project manifest. Commit this — it holds no credentials.\n\
          # Credentials resolve separately, keyed by the endpoint below.\n\n",
@@ -229,7 +271,7 @@ pub fn project_manifest(o: &ManifestOpts) -> String {
     if let Some(i) = &o.install {
         s.push_str(&format!("install = {}\n", q(i)));
     }
-    s
+    Ok(s)
 }
 
 /// Write a file that must not already exist. `secret` files are owner-only.
@@ -339,7 +381,8 @@ mod tests {
             admin_password: None,
             tls_skip_verify: false,
         };
-        let f: crate::manifest::CredentialsFile = toml::from_str(&credentials(&o)).unwrap();
+        let f: crate::manifest::CredentialsFile =
+            toml::from_str(&credentials(&o).unwrap()).unwrap();
         // The whole point of this file is that lookup by endpoint finds it.
         let c = crate::manifest::credentials_from_file(&f, "https://binstore.internal:8080")
             .expect("the generated entry must be findable by its own endpoint");
@@ -356,7 +399,7 @@ mod tests {
             pin: Some("5.0".into()),
             cargo_detected: false,
         };
-        let text = project_manifest(&o);
+        let text = project_manifest(&o).unwrap();
         let m = crate::manifest::parse(&text, std::path::Path::new("/p/binstore.toml")).unwrap();
         assert_eq!(m.endpoint, "https://binstore.internal:8080");
         assert_eq!(m.artifacts.len(), 1);
@@ -474,7 +517,7 @@ mod tests {
             admin_password: None,
             tls_skip_verify: false,
         };
-        let text = credentials(&o);
+        let text = credentials(&o).unwrap();
         let f: crate::manifest::CredentialsFile = toml::from_str(&text).unwrap();
         let c = crate::manifest::credentials_from_file(&f, "https://x").unwrap();
         assert_eq!(c.read_token.as_deref(), Some(TRICKY), "{text}");
@@ -490,7 +533,7 @@ mod tests {
             pin: None,
             cargo_detected: false,
         };
-        let text = project_manifest(&o);
+        let text = project_manifest(&o).unwrap();
         let m = crate::manifest::parse(&text, std::path::Path::new("/p/binstore.toml")).unwrap();
         assert_eq!(m.artifacts[0].name.as_deref(), Some(TRICKY), "{text}");
     }
@@ -641,6 +684,97 @@ mod tests {
         }
     }
 
+    /// The generator and the sidecar writer must agree on what an endpoint may
+    /// contain. They did not: `kv_safe` refused only newline/CR/NUL/quote, so
+    /// `gen-client-config --endpoint 'https://x/$(touch PWNED)'` was accepted,
+    /// and `assets/client.sh` re-emitted that value into a sidecar it then
+    /// sourced. Anything `config::shell_unsafe` rejects must be rejected here,
+    /// in every generator that writes an endpoint a sidecar will carry.
+    #[test]
+    fn generators_refuse_an_endpoint_the_sidecar_writer_would_refuse() {
+        for endpoint in [
+            "https://x/$(touch PWNED)",
+            "https://x/`id`",
+            "https://x;rm -rf /",
+            "https://x y",
+            "https://x|tee",
+            "https://x&",
+            "https://x>out",
+        ] {
+            assert!(
+                crate::config::shell_unsafe(endpoint),
+                "test input {endpoint:?} is not actually shell-unsafe"
+            );
+
+            let err = client_config(&ClientOpts {
+                endpoint: endpoint.into(),
+                read_token: "tok".into(),
+                tls_skip_verify: false,
+                admin_user: None,
+                admin_password: None,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, GenError::ShellUnsafe { field: "endpoint", .. }),
+                "client_config accepted {endpoint:?}: {err}"
+            );
+
+            let err = project_manifest(&ManifestOpts {
+                endpoint: endpoint.into(),
+                group: "tools".into(),
+                name: Some("tlsproxy".into()),
+                install: None,
+                pin: None,
+                cargo_detected: false,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, GenError::ShellUnsafe { .. }),
+                "project_manifest accepted {endpoint:?}: {err}"
+            );
+
+            let err = credentials(&CredOpts {
+                endpoint: endpoint.into(),
+                read_token: Some("tok".into()),
+                admin_user: None,
+                admin_password: None,
+                tls_skip_verify: false,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, GenError::ShellUnsafe { .. }),
+                "credentials accepted {endpoint:?}: {err}"
+            );
+        }
+    }
+
+    /// The corollary: whatever the generator does accept must survive the
+    /// sidecar writer, or an endpoint could be configured that makes every
+    /// install fail after the bytes have already landed.
+    #[test]
+    fn a_generated_endpoint_is_always_writable_as_a_sidecar_source() {
+        for endpoint in [
+            "https://binstore.internal:8080",
+            "http://127.0.0.1:8080/",
+            "https://binstore.example.com/base-path",
+        ] {
+            let text = client_config(&ClientOpts {
+                endpoint: endpoint.into(),
+                read_token: "tok".into(),
+                tls_skip_verify: false,
+                admin_user: None,
+                admin_password: None,
+            })
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("config");
+            std::fs::write(&p, &text).unwrap();
+            let loaded = crate::config::ClientConfig::load(&p).unwrap();
+            crate::config::Sidecar::check_source(&loaded.endpoint, &p)
+                .expect("a generated endpoint must be writable into a sidecar");
+        }
+    }
+
     #[test]
     fn project_manifest_comment_reflects_whether_cargo_was_actually_detected() {
         let with_cargo = ManifestOpts {
@@ -651,14 +785,14 @@ mod tests {
             pin: None,
             cargo_detected: true,
         };
-        let text = project_manifest(&with_cargo);
+        let text = project_manifest(&with_cargo).unwrap();
         assert!(text.contains("Cargo.toml"), "{text}");
 
         let without_cargo = ManifestOpts {
             cargo_detected: false,
             ..with_cargo
         };
-        let text = project_manifest(&without_cargo);
+        let text = project_manifest(&without_cargo).unwrap();
         assert!(
             !text.contains("Cargo.toml"),
             "no Cargo.toml was found; the comment must not claim one supplies the name: {text}"

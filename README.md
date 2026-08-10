@@ -95,8 +95,13 @@ sweep_grace_secs = 3600          # never collect a blob younger than this
 ```
 
 ```sh
-./binstore serve --server-config binstore-server.toml
+./binstore serve                                   # reads ./binstore-server.toml
+./binstore serve --server-config /etc/binstore/server.toml
 ```
+
+`binstore-server.toml` is the default because `binstore.toml` is already taken:
+that name is the *project manifest* (see "Publishing from a Rust project"), a
+different schema entirely. The two files share nothing but a directory.
 
 Exactly one server may run against a prefix — SlateDB is single-writer.
 
@@ -136,6 +141,18 @@ Hand-editing works too: it is `key=value`, and quoting is optional for a value
 that doesn't need it — a single quote inside a value cannot be represented at
 all, so `gen-client-config` refuses one rather than writing a file that would
 load back truncated.
+
+`tls_skip_verify` is `1` or `true` (any case) and nothing else — the same
+definition the credentials file, `BINSTORE_TLS_SKIP_VERIFY` and `client.sh` all
+use, so the Rust and shell clients can never disagree about whether to check a
+certificate.
+
+The `endpoint` is held to a stricter rule than the other values: no whitespace
+and none of ``$ ` " ' \ ; & | < > ( )``. It doesn't stay in this file — every
+download copies it verbatim into the installed binary's `.meta` sidecar, and
+`client.sh` sources sidecars with a real shell. Refusing at generation time is
+the difference between a clear error now and a machine that has fetched a
+binary it cannot write a sidecar for.
 
 ## Daily use
 
@@ -286,11 +303,29 @@ binstore gen-credentials --endpoint https://binstore.internal:8080 \
 # wrote ~/.config/binstore/credentials.toml
 ```
 
-Order: `BINSTORE_*` environment variables, `--config`,
+Order: `BINSTORE_*` environment variables, `--config` (when you passed one),
 `~/.config/binstore/credentials.toml`, then `/etc/binstore/config`. First hit
 wins — a machine running `publish` or `sync` needs nothing but its normal
 `/etc/binstore/config`; a developer's laptop typically uses the per-user file
-instead, since `/etc/binstore/config` there would usually not exist.
+instead, since `/etc/binstore/config` there would usually not exist. Passing
+`--config /etc/binstore/config` explicitly just moves that file to the second
+position; it is never read twice.
+
+A file only counts when it names the manifest's endpoint itself, and when it
+carries a `read_token` or a complete `admin_user` + `admin_password` pair:
+
+```
+binstore: no credentials for https://binstore.example.com; tried BINSTORE_READ_TOKEN/...,
+--config, ~/.config/binstore/credentials.toml, /etc/binstore/config (a file source counts
+only when it names this endpoint itself and carries a read_token or an
+admin_user/admin_password pair); /etc/binstore/config is for https://binstore.internal:8080
+```
+
+`binstore.toml` is committed, so it names whatever endpoint its author chose.
+Matching every file on its own endpoint is what keeps a `git clone` — or a
+one-line pull request editing `endpoint =` — from spending this machine's admin
+password against someone else's host. Environment variables are the one
+exception, because you set those yourself when you run the command.
 
 ### Deploying with a manifest
 

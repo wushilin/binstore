@@ -55,6 +55,10 @@ pub enum ManifestError {
     Ambiguous { count: usize, have: String },
     #[error("no credentials for {endpoint}; tried {tried}")]
     NoCredentials { endpoint: String, tried: String },
+    #[error("no {field} could be determined; {hint}")]
+    MissingField { field: &'static str, hint: &'static str },
+    #[error("`{version}` is not a binstore version (exactly three numeric components, e.g. 5.0.1); pass --version to publish it under a different one")]
+    BadVersion { version: String },
 }
 
 /// Walk up from `start` looking for `binstore.toml`, the way Cargo finds
@@ -254,6 +258,89 @@ pub fn warn_if_permissive(path: &Path) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CoordFlags {
+    pub group: Option<String>,
+    pub name: Option<String>,
+    pub arch: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCoords {
+    pub group: String,
+    pub name: String,
+    pub arch: String,
+    pub version: String,
+    /// Set when the manifest overrode a value cargo also supplied, so publish
+    /// can print it before any bytes move.
+    pub note: Option<String>,
+}
+
+/// Flag beats manifest beats cargo beats default.
+pub fn resolve_coords(
+    entry: &ArtifactEntry,
+    flags: &CoordFlags,
+    cargo: Option<&crate::cargo::CargoPackage>,
+    host_arch: &str,
+) -> Result<ResolvedCoords, ManifestError> {
+    let group = flags.group.clone().unwrap_or_else(|| entry.group.clone());
+
+    let name = flags
+        .name
+        .clone()
+        .or_else(|| entry.name.clone())
+        .or_else(|| cargo.map(|c| c.name.clone()))
+        .ok_or_else(|| ManifestError::MissingField {
+            field: "name",
+            hint: "set `name` in the manifest or pass --name",
+        })?;
+
+    let arch = flags
+        .arch
+        .clone()
+        .or_else(|| entry.arch.clone())
+        .unwrap_or_else(|| host_arch.to_string());
+
+    let mut note = None;
+    let version = match (&flags.version, &entry.version, cargo) {
+        (Some(v), _, _) => v.clone(),
+        (None, Some(v), Some(c)) => {
+            if v != &c.version {
+                note = Some(format!(
+                    "manifest version {v} overrides Cargo.toml {}",
+                    c.version
+                ));
+            }
+            v.clone()
+        }
+        (None, Some(v), None) => v.clone(),
+        (None, None, Some(c)) => c.version.clone(),
+        (None, None, None) => {
+            return Err(ManifestError::MissingField {
+                field: "version",
+                hint: "set `version` in the manifest or pass --version",
+            })
+        }
+    };
+
+    // Refuse rather than strip: publishing `1.0.0-rc.1` as plain `1.0.0` would
+    // let a release candidate outrank and impersonate the real release.
+    if version.parse::<crate::model::Version>().is_err() {
+        return Err(ManifestError::BadVersion {
+            version: version.clone(),
+        });
+    }
+
+    Ok(ResolvedCoords {
+        group,
+        name,
+        arch,
+        version,
+        note,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +532,80 @@ read_token = "other-tok"
         assert!(msg.contains("BINSTORE_READ_TOKEN"), "{msg}");
         assert!(msg.contains("credentials.toml"), "{msg}");
         assert!(msg.contains("/etc/binstore/config"), "{msg}");
+    }
+
+    use crate::cargo::CargoPackage;
+
+    fn pkg(version: &str) -> CargoPackage {
+        CargoPackage {
+            name: "tlsproxy".into(),
+            version: version.into(),
+            target_directory: PathBuf::from("/proj/target"),
+            bins: vec!["tlsproxy".into()],
+        }
+    }
+
+    fn entry() -> ArtifactEntry {
+        parse(ONE, &p()).unwrap().artifacts.remove(0)
+    }
+
+    fn no_flags() -> CoordFlags {
+        CoordFlags { group: None, name: None, arch: None, version: None }
+    }
+
+    #[test]
+    fn version_comes_from_cargo_when_the_manifest_omits_it() {
+        let r = resolve_coords(&entry(), &no_flags(), Some(&pkg("5.0.1")), "amd64").unwrap();
+        assert_eq!(r.group, "tools");
+        assert_eq!(r.name, "tlsproxy");
+        assert_eq!(r.arch, "amd64");
+        assert_eq!(r.version, "5.0.1");
+        assert!(r.note.is_none(), "nothing was overridden");
+    }
+
+    #[test]
+    fn a_manifest_version_wins_and_says_so() {
+        let mut e = entry();
+        e.version = Some("9.9.9".into());
+        let r = resolve_coords(&e, &no_flags(), Some(&pkg("5.0.1")), "amd64").unwrap();
+        assert_eq!(r.version, "9.9.9");
+        let note = r.note.expect("an override must be announced");
+        assert!(note.contains("5.0.1") && note.contains("9.9.9"), "{note}");
+    }
+
+    #[test]
+    fn a_flag_beats_the_manifest() {
+        let mut e = entry();
+        e.version = Some("9.9.9".into());
+        let flags = CoordFlags { version: Some("7.0.0".into()), ..no_flags() };
+        let r = resolve_coords(&e, &flags, Some(&pkg("5.0.1")), "amd64").unwrap();
+        assert_eq!(r.version, "7.0.0");
+    }
+
+    #[test]
+    fn a_prerelease_cargo_version_is_refused_not_stripped() {
+        let err = resolve_coords(&entry(), &no_flags(), Some(&pkg("1.0.0-rc.1")), "amd64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1.0.0-rc.1"), "{err}");
+        assert!(err.contains("--version"), "must say how to proceed: {err}");
+        assert!(
+            !err.contains("stripped"),
+            "publishing an rc as the plain release would let it outrank the real one"
+        );
+    }
+
+    #[test]
+    fn a_non_rust_project_needs_a_version_in_the_manifest() {
+        let err = resolve_coords(&entry(), &no_flags(), None, "amd64").unwrap_err();
+        assert!(err.to_string().contains("version"), "{err}");
+    }
+
+    #[test]
+    fn the_name_defaults_to_the_cargo_package_name() {
+        let mut e = entry();
+        e.name = None;
+        let r = resolve_coords(&e, &no_flags(), Some(&pkg("5.0.1")), "amd64").unwrap();
+        assert_eq!(r.name, "tlsproxy");
     }
 }

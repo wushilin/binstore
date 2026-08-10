@@ -1,0 +1,7 @@
+endpoint = "http://127.0.0.1:8899"
+
+[[artifact]]
+group = "tools"
+name = "binstore"
+install = "/usr/local/bin/binstore"
+pin = "0.1"

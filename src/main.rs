@@ -7,6 +7,7 @@ use binstore::api::{self, AppState};
 use binstore::auth::AuthContext;
 use binstore::client::{self, Client, UpdateOutcome};
 use binstore::config::{ClientConfig, ServerConfig, Sidecar};
+use binstore::manifest::{self, ArtifactEntry, CoordFlags, Credentials, Manifest};
 use binstore::model::{Coords, Ident, Pin, Version};
 use binstore::store::Store;
 use clap::{Parser, Subcommand};
@@ -119,15 +120,44 @@ enum Command {
     },
     /// Report inconsistencies without changing anything.
     Fsck,
+    /// Publish a build using binstore.toml, taking name and version from Cargo.toml.
+    Publish {
+        /// Binary to publish. Given explicitly, no build is run.
+        file: Option<PathBuf>,
+        /// Which [[artifact]] to publish, when the manifest declares several.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        /// Cross-compile target triple.
+        #[arg(long)]
+        target: Option<String>,
+        /// Cargo bin target, when the package has more than one.
+        #[arg(long)]
+        bin: Option<String>,
+        #[arg(long, default_value = "release")]
+        profile: String,
+        /// Comma-separated cargo features.
+        #[arg(long)]
+        features: Option<String>,
+        /// Publish what is already built.
+        #[arg(long)]
+        no_build: bool,
+        /// Resolve and print, upload nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Manifest path; by default binstore.toml is found by walking up.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
 }
 
 fn detect_arch() -> String {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    }
-    .to_string()
+    binstore::cargo::map_arch(std::env::consts::ARCH)
 }
 
 fn coords(group: &str, name: &str, arch: &Option<String>) -> anyhow::Result<Coords> {
@@ -156,6 +186,79 @@ fn endpoint_of(path: &std::path::Path) -> String {
     ClientConfig::load(path)
         .map(|c| c.endpoint)
         .unwrap_or_default()
+}
+
+/// Load the manifest named by `--manifest`, or find one by walking up.
+fn load_manifest(explicit: &Option<PathBuf>) -> anyhow::Result<Manifest> {
+    let path = match explicit {
+        Some(p) => p.clone(),
+        None => {
+            let cwd = std::env::current_dir()?;
+            manifest::discover(&cwd)
+                .ok_or_else(|| manifest::ManifestError::NotFound(cwd))?
+        }
+    };
+    Ok(manifest::load(&path)?)
+}
+
+/// Build a `Client` for a manifest's endpoint, resolving credentials through
+/// the documented chain.
+fn client_for_manifest(m: &Manifest, config: &std::path::Path) -> anyhow::Result<Client> {
+    let explicit = ClientConfig::load(config).ok().map(|c| Credentials {
+        read_token: c.read_token.clone(),
+        admin: match (&c.admin_user, &c.admin_password) {
+            (Some(u), Some(p)) => Some((u.clone(), p.clone())),
+            _ => None,
+        },
+        source: config.display().to_string(),
+    });
+
+    let user_file = manifest::user_credentials_path().and_then(|p| {
+        let text = std::fs::read_to_string(&p).ok()?;
+        #[cfg(unix)]
+        manifest::warn_if_permissive(&p);
+        toml::from_str::<manifest::CredentialsFile>(&text).ok()
+    });
+
+    let env = |k: &str| std::env::var(k).ok();
+    let sources = manifest::CredentialSources {
+        env: &env,
+        explicit,
+        user_file,
+        machine: None,
+    };
+    let endpoint =
+        std::env::var("BINSTORE_ENDPOINT").unwrap_or_else(|_| m.endpoint.clone());
+    let creds = manifest::resolve_credentials(&endpoint, &sources)?;
+    Ok(Client::new(
+        &endpoint,
+        creds.read_token,
+        creds.admin,
+        false,
+    )?)
+}
+
+/// Compile, unless the caller supplied a path or asked not to.
+fn cargo_build(
+    profile: &str,
+    target: &Option<String>,
+    bin: &str,
+    features: &Option<String>,
+) -> anyhow::Result<()> {
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "--profile", profile, "--bin", bin]);
+    if let Some(t) = target {
+        cmd.args(["--target", t]);
+    }
+    if let Some(f) = features {
+        cmd.args(["--features", f]);
+    }
+    // Inherit stdio so cargo's own diagnostics reach the operator unchanged.
+    let status = cmd.status()?;
+    if !status.success() {
+        anyhow::bail!("cargo build failed; nothing was published");
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -376,6 +479,77 @@ async fn run() -> anyhow::Result<ExitCode> {
                 }
                 Err(e) => Ok(report(e)),
             }
+        }
+
+        Command::Publish {
+            file, name, group, version, arch, target, bin,
+            profile, features, no_build, dry_run, manifest: manifest_path,
+        } => {
+            let m = load_manifest(&manifest_path)?;
+            let entry: &ArtifactEntry = m.select(name.as_deref())?;
+
+            let dir = std::env::current_dir()?;
+            // A non-Rust project has no metadata; that is not an error until
+            // something actually needs a field only cargo could supply.
+            let pkg = match binstore::cargo::run_metadata(&dir) {
+                Ok(p) => Some(p),
+                Err(_) if file.is_some() || entry.version.is_some() => None,
+                Err(e) => return Err(e.into()),
+            };
+
+            let host = binstore::cargo::map_arch(std::env::consts::ARCH);
+            // `--name` selects which [[artifact]] to publish; it is not an
+            // override of the artifact's name, so it is not a coordinate flag.
+            let flags = CoordFlags {
+                group: group.clone(),
+                name: None,
+                arch: arch.clone(),
+                version: version.clone(),
+            };
+            let r = manifest::resolve_coords(entry, &flags, pkg.as_ref(), &host)?;
+            if let Some(note) = &r.note {
+                println!("note: {note}");
+            }
+
+            let path = match (&file, &pkg) {
+                (Some(f), _) => f.clone(),
+                (None, Some(p)) => {
+                    let chosen = binstore::cargo::select_bin(p, bin.as_deref())?;
+                    if !no_build {
+                        cargo_build(&profile, &target, &chosen, &features)?;
+                    }
+                    binstore::cargo::binary_path(p, target.as_deref(), &profile, &chosen)
+                }
+                (None, None) => anyhow::bail!(
+                    "not a Rust project; give the binary as an argument"
+                ),
+            };
+
+            println!(
+                "publishing {}/{} {} {} from {}",
+                r.group, r.name, r.version, r.arch, path.display()
+            );
+            if dry_run {
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let c = Coords {
+                group: Ident::new(&r.group)?,
+                name: Ident::new(&r.name)?,
+                arch: Ident::new(&r.arch)?,
+            };
+            let v: Version = r.version.parse()?;
+            let client = client_for_manifest(&m, &cli.config)?;
+            let out = match client.push_file(&c, &v, &path).await {
+                Ok(o) => o,
+                Err(e) => return Ok(report(e)),
+            };
+            // push_file returns the raw JSON envelope (build/deduped/pruned), the
+            // same shape `Push` already prints from; pull the build back out of it
+            // to report the four-component id the operator actually wants.
+            let build: binstore::model::Build = serde_json::from_value(out["build"].clone())?;
+            println!("published {}", build.full_id());
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

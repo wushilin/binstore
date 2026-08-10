@@ -154,6 +154,14 @@ enum Command {
         #[arg(long)]
         manifest: Option<PathBuf>,
     },
+    /// Install or update every artifact declared in binstore.toml.
+    Sync {
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Report what would change without touching any file.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn detect_arch() -> String {
@@ -550,6 +558,48 @@ async fn run() -> anyhow::Result<ExitCode> {
             println!("published {}", build.full_id());
             Ok(ExitCode::SUCCESS)
         }
+
+        Command::Sync { manifest: manifest_path, dry_run } => {
+            let m = load_manifest(&manifest_path)?;
+            let client = client_for_manifest(&m, &cli.config)?;
+            let host = binstore::cargo::map_arch(std::env::consts::ARCH);
+            let mut results = Vec::new();
+
+            for entry in &m.artifacts {
+                let Some(install) = &entry.install else {
+                    continue; // publish-only entry
+                };
+                // The suffix is purely a filename; the sidecar follows it,
+                // because Sidecar::path_for appends to whatever path it is given.
+                let mut target = install.clone().into_os_string();
+                target.push(&entry.suffix);
+                let target = PathBuf::from(target);
+
+                let name = entry.name.clone().unwrap_or_else(|| entry.group.clone());
+                let arch = entry.arch.clone().unwrap_or_else(|| host.clone());
+                let pin: Pin = entry.pin.clone().unwrap_or_default().parse()?;
+                let c = Coords {
+                    group: Ident::new(&entry.group)?,
+                    name: Ident::new(&name)?,
+                    arch: Ident::new(&arch)?,
+                };
+
+                let outcome = sync_one(&client, &c, &pin, &target, &m.endpoint, dry_run).await;
+                match outcome {
+                    Ok(o) => {
+                        println!("{name}: {}", describe(&o));
+                        results.push(client::SyncItem::Ok(o));
+                    }
+                    Err(e) => {
+                        // Keep going: a partly updated machine beats one that
+                        // stopped at the first artifact.
+                        eprintln!("{name}: {e}");
+                        results.push(client::SyncItem::Failed(e.exit_code()));
+                    }
+                }
+            }
+            Ok(ExitCode::from(client::aggregate(&results) as u8))
+        }
     }
 }
 
@@ -728,6 +778,66 @@ async fn update(
         }
     }
     Ok(ExitCode::from(decision.exit_code() as u8))
+}
+
+fn describe(o: &UpdateOutcome) -> String {
+    match o {
+        UpdateOutcome::AlreadyCurrent { id } => format!("{id} already current"),
+        UpdateOutcome::Updated { from, to } => format!("updated {from} -> {to}"),
+        UpdateOutcome::RolledBack { from, to } => format!("rolled back {from} -> {to}"),
+        UpdateOutcome::Repinned { from, to } => format!("re-pinned {from} -> {to}"),
+    }
+}
+
+/// Install or update one artifact, reusing the same rules `update` applies.
+async fn sync_one(
+    client: &Client,
+    c: &Coords,
+    pin: &Pin,
+    target: &std::path::Path,
+    endpoint: &str,
+    dry_run: bool,
+) -> Result<UpdateOutcome, client::ClientError> {
+    let build = client.resolve(c, pin).await?;
+    let meta_path = client::sidecar_path(target);
+
+    let Ok(sidecar) = Sidecar::read(&meta_path) else {
+        // No sidecar: a first install, so there is nothing to move backward from.
+        if dry_run {
+            return Ok(UpdateOutcome::Updated {
+                from: "(absent)".into(),
+                to: build.full_id(),
+            });
+        }
+        client.install(&build, target).await?;
+        Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
+            .write(&meta_path)
+            .map_err(|e| client::ClientError::Local(e.to_string()))?;
+        return Ok(UpdateOutcome::Updated {
+            from: "(absent)".into(),
+            to: build.full_id(),
+        });
+    };
+
+    let still_valid = client
+        .exists_unyanked(c, &sidecar.version, sidecar.build)
+        .await?;
+    let local = client::LocalState {
+        version: &sidecar.version,
+        seq: sidecar.build,
+        sha256: &sidecar.sha256,
+        still_valid,
+        matches_pin: pin.matches(&sidecar.version, sidecar.build),
+    };
+    let outcome = client::decide(local, &build)?;
+
+    if !dry_run && !matches!(outcome, UpdateOutcome::AlreadyCurrent { .. }) {
+        client.install(&build, target).await?;
+        Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
+            .write(&meta_path)
+            .map_err(|e| client::ClientError::Local(e.to_string()))?;
+    }
+    Ok(outcome)
 }
 
 async fn serve(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {

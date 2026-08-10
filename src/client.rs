@@ -409,6 +409,49 @@ pub fn sidecar_path(binary: &Path) -> PathBuf {
     Sidecar::path_for(binary)
 }
 
+/// One artifact's result during a sync.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SyncItem {
+    Ok(UpdateOutcome),
+    Failed(i32),
+}
+
+/// Collapse per-artifact results into one exit code, preserving the contract a
+/// deploy script already relies on.
+///
+/// A failure on one artifact does not stop the others, so the code has to say
+/// "something failed" without hiding that other things moved.
+pub fn aggregate(items: &[SyncItem]) -> i32 {
+    let worst_failure = items
+        .iter()
+        .filter_map(|i| match i {
+            SyncItem::Failed(c) => Some(*c),
+            SyncItem::Ok(_) => None,
+        })
+        .max();
+    if let Some(code) = worst_failure {
+        return code;
+    }
+    let outcomes = || {
+        items.iter().filter_map(|i| match i {
+            SyncItem::Ok(o) => Some(o),
+            SyncItem::Failed(_) => None,
+        })
+    };
+    if outcomes().any(|o| matches!(o, UpdateOutcome::RolledBack { .. })) {
+        return exit::ROLLED_BACK;
+    }
+    if outcomes().any(|o| {
+        matches!(
+            o,
+            UpdateOutcome::Updated { .. } | UpdateOutcome::Repinned { .. }
+        )
+    }) {
+        return exit::UPDATED;
+    }
+    exit::CURRENT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +590,58 @@ mod tests {
         let t = build("5.0.1", 129, "older");
         let err = decide(local(&v("5.0.1"), 130, "current"), &t).unwrap_err();
         assert_eq!(err.exit_code(), exit::REFUSED_BACKWARD);
+    }
+
+    fn upd() -> UpdateOutcome {
+        UpdateOutcome::Updated { from: "5.0.1.1".into(), to: "5.0.1.2".into() }
+    }
+    fn back() -> UpdateOutcome {
+        UpdateOutcome::RolledBack { from: "5.0.1.2".into(), to: "5.0.1.1".into() }
+    }
+    fn cur() -> UpdateOutcome {
+        UpdateOutcome::AlreadyCurrent { id: "5.0.1.1".into() }
+    }
+
+    #[test]
+    fn aggregate_is_zero_only_when_everything_was_current() {
+        assert_eq!(aggregate(&[]), 0);
+        assert_eq!(aggregate(&[SyncItem::Ok(cur()), SyncItem::Ok(cur())]), 0);
+    }
+
+    #[test]
+    fn aggregate_reports_a_change_so_the_deploy_script_restarts() {
+        assert_eq!(aggregate(&[SyncItem::Ok(cur()), SyncItem::Ok(upd())]), exit::UPDATED);
+    }
+
+    #[test]
+    fn a_rollback_outranks_an_update() {
+        assert_eq!(
+            aggregate(&[SyncItem::Ok(upd()), SyncItem::Ok(back())]),
+            exit::ROLLED_BACK,
+            "a rollback is the more alarming event and both mean restart"
+        );
+    }
+
+    #[test]
+    fn any_failure_outranks_every_success_and_the_worst_one_wins() {
+        let items = [
+            SyncItem::Ok(upd()),
+            SyncItem::Failed(exit::NETWORK),
+            SyncItem::Failed(exit::LOCAL),
+        ];
+        assert_eq!(
+            aggregate(&items),
+            exit::LOCAL,
+            "the numerically largest failure is the most actionable"
+        );
+    }
+
+    #[test]
+    fn a_repin_counts_as_an_ordinary_change() {
+        let items = [SyncItem::Ok(UpdateOutcome::Repinned {
+            from: "5.0.1.1".into(),
+            to: "6.0.0.1".into(),
+        })];
+        assert_eq!(aggregate(&items), exit::UPDATED);
     }
 }

@@ -22,8 +22,8 @@ pub enum CargoError {
     Failed(String),
     #[error("parsing cargo metadata: {0}")]
     Parse(String),
-    #[error("no package found in {0}; is this a Rust project?")]
-    NoPackage(PathBuf),
+    #[error("no package rooted at {dir}; cargo reported: {candidates}")]
+    NoPackage { dir: PathBuf, candidates: String },
     #[error("package `{pkg}` has no [[bin]] target, so there is nothing to publish")]
     NoBin { pkg: String },
     #[error("package `{pkg}` has several bin targets; pass --bin to choose one (have: {have})")]
@@ -61,7 +61,26 @@ pub fn parse_metadata(json: &str, manifest_dir: &Path) -> Result<CargoPackage, C
         .packages
         .iter()
         .find(|p| p.manifest_path.parent() == Some(manifest_dir))
-        .ok_or_else(|| CargoError::NoPackage(manifest_dir.into()))?;
+        .ok_or_else(|| {
+            // The common real-world failure here isn't "no Rust project" — it's a
+            // canonicalization mismatch (symlinks, or `run_metadata` falling back
+            // to an un-canonicalized path). Naming what cargo actually reported
+            // makes that mismatch visible instead of sending the operator to
+            // look for a nonexistent missing project.
+            let candidates = if meta.packages.is_empty() {
+                "(none)".to_string()
+            } else {
+                meta.packages
+                    .iter()
+                    .map(|p| p.manifest_path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            CargoError::NoPackage {
+                dir: manifest_dir.into(),
+                candidates,
+            }
+        })?;
 
     Ok(CargoPackage {
         name: pkg.name.clone(),
@@ -225,6 +244,15 @@ mod tests {
 
     #[test]
     fn a_directory_with_no_matching_package_is_an_error() {
-        assert!(parse_metadata(META, Path::new("/elsewhere")).is_err());
+        let err = parse_metadata(META, Path::new("/elsewhere")).unwrap_err().to_string();
+        // The failure is a path mismatch, not "no Rust project here" — the
+        // message must show what cargo actually found so the discrepancy
+        // (e.g. canonicalization disagreeing with cargo's own resolution) is
+        // diagnosable rather than sending the operator looking for a missing
+        // project that in fact exists.
+        assert!(
+            err.contains("/proj/Cargo.toml") || err.contains("/proj/helper/Cargo.toml"),
+            "{err}"
+        );
     }
 }

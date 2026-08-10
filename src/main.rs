@@ -756,7 +756,8 @@ async fn run() -> anyhow::Result<ExitCode> {
                     }
                 };
 
-                let outcome = sync_one(&client, &c, &pin, &target, &m.endpoint, dry_run).await;
+                let outcome =
+                    client::sync_one(&client, &c, &pin, &target, &m.endpoint, dry_run).await;
                 match outcome {
                     Ok(o) => {
                         println!("{name}: {}", describe(&o));
@@ -1046,73 +1047,6 @@ fn entry_coords(
     };
     let pin: Pin = pin.parse().map_err(|e| bad("pin", &e))?;
     Ok((c, pin))
-}
-
-/// Install or update one artifact, reusing the same rules `update` applies.
-async fn sync_one(
-    client: &Client,
-    c: &Coords,
-    pin: &Pin,
-    target: &std::path::Path,
-    endpoint: &str,
-    dry_run: bool,
-) -> Result<UpdateOutcome, client::ClientError> {
-    let build = client.resolve(c, pin).await?;
-    let meta_path = client::sidecar_path(target);
-
-    let sidecar = match Sidecar::read(&meta_path) {
-        Ok(s) => s,
-        // A genuinely absent sidecar is a first install: there is nothing to
-        // move backward from. Anything else — corrupt, truncated, missing a
-        // key, unreadable for permissions — must not be folded into that same
-        // case, or `decide` never runs and a bad sidecar next to a binary
-        // newer than the pin's target gets silently downgraded and reported
-        // as an ordinary update instead of refused.
-        Err(binstore::config::ConfigError::Io { ref source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            if dry_run {
-                return Ok(UpdateOutcome::Updated {
-                    from: "(absent)".into(),
-                    to: build.full_id(),
-                });
-            }
-            client.install(&build, target).await?;
-            Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
-                .write(&meta_path)
-                .map_err(|e| client::ClientError::Local(e.to_string()))?;
-            return Ok(UpdateOutcome::Updated {
-                from: "(absent)".into(),
-                to: build.full_id(),
-            });
-        }
-        Err(e) => {
-            return Err(client::ClientError::Local(format!(
-                "reading sidecar {}: {e}",
-                meta_path.display()
-            )));
-        }
-    };
-
-    let still_valid = client
-        .exists_unyanked(c, &sidecar.version, sidecar.build)
-        .await?;
-    let local = client::LocalState {
-        version: &sidecar.version,
-        seq: sidecar.build,
-        sha256: &sidecar.sha256,
-        still_valid,
-        matches_pin: pin.matches(&sidecar.version, sidecar.build),
-    };
-    let outcome = client::decide(local, &build)?;
-
-    if !dry_run && !matches!(outcome, UpdateOutcome::AlreadyCurrent { .. }) {
-        client.install(&build, target).await?;
-        Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
-            .write(&meta_path)
-            .map_err(|e| client::ClientError::Local(e.to_string()))?;
-    }
-    Ok(outcome)
 }
 
 async fn serve(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {

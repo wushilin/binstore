@@ -404,6 +404,78 @@ pub fn decide(
     })
 }
 
+/// Install or update one artifact, reusing the same rules `update` applies.
+///
+/// Lives here rather than in `main` so it is reachable from an integration
+/// test: this is where a corrupt sidecar is told apart from an absent one, and
+/// that distinction is the difference between a first install and a silent
+/// downgrade.
+pub async fn sync_one(
+    client: &Client,
+    c: &Coords,
+    pin: &Pin,
+    target: &Path,
+    endpoint: &str,
+    dry_run: bool,
+) -> Result<UpdateOutcome> {
+    let build = client.resolve(c, pin).await?;
+    let meta_path = sidecar_path(target);
+
+    let sidecar = match Sidecar::read(&meta_path) {
+        Ok(s) => s,
+        // A genuinely absent sidecar is a first install: there is nothing to
+        // move backward from. Anything else — corrupt, truncated, missing a
+        // key, unreadable for permissions — must not be folded into that same
+        // case, or `decide` never runs and a bad sidecar next to a binary
+        // newer than the pin's target gets silently downgraded and reported
+        // as an ordinary update instead of refused.
+        Err(crate::config::ConfigError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            if dry_run {
+                return Ok(UpdateOutcome::Updated {
+                    from: "(absent)".into(),
+                    to: build.full_id(),
+                });
+            }
+            client.install(&build, target).await?;
+            Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
+                .write(&meta_path)
+                .map_err(|e| ClientError::Local(e.to_string()))?;
+            return Ok(UpdateOutcome::Updated {
+                from: "(absent)".into(),
+                to: build.full_id(),
+            });
+        }
+        Err(e) => {
+            return Err(ClientError::Local(format!(
+                "reading sidecar {}: {e}",
+                meta_path.display()
+            )));
+        }
+    };
+
+    let still_valid = client
+        .exists_unyanked(c, &sidecar.version, sidecar.build)
+        .await?;
+    let local = LocalState {
+        version: &sidecar.version,
+        seq: sidecar.build,
+        sha256: &sidecar.sha256,
+        still_valid,
+        matches_pin: pin.matches(&sidecar.version, sidecar.build),
+    };
+    let outcome = decide(local, &build)?;
+
+    if !dry_run && !matches!(outcome, UpdateOutcome::AlreadyCurrent { .. }) {
+        client.install(&build, target).await?;
+        Sidecar::from_build(&build, pin.clone(), endpoint.to_string())
+            .write(&meta_path)
+            .map_err(|e| ClientError::Local(e.to_string()))?;
+    }
+    Ok(outcome)
+}
+
 /// Where the sidecar for a binary lives.
 pub fn sidecar_path(binary: &Path) -> PathBuf {
     Sidecar::path_for(binary)

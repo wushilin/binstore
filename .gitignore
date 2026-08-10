@@ -2,6 +2,10 @@
 target/
 
 # Local configs hold credentials — never commit
+binstore-server.toml
+# This checkout's own binstore.toml predates the rename and is a *server*
+# config, secrets and all. The project manifest that now owns the name is
+# meant to be committed — see binstore.toml.example.
 binstore.toml
 *.local.toml
 client.conf

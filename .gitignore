@@ -5,3 +5,4 @@ target/
 binstore.toml
 *.local.toml
 client.conf
+.superpowers/

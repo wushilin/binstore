@@ -1228,9 +1228,11 @@ Add the dispatch arm inside `run()`:
             };
 
             let host = binstore::cargo::map_arch(std::env::consts::ARCH);
+            // `--name` selects which [[artifact]] to publish; it is not an
+            // override of the artifact's name, so it is not a coordinate flag.
             let flags = CoordFlags {
                 group: group.clone(),
-                name: entry.name.clone().or(name.clone()),
+                name: None,
                 arch: arch.clone(),
                 version: version.clone(),
             };
@@ -2104,7 +2106,10 @@ git commit -m "Redesign the UI shell and collapse the index to one row per artif
 - Consumes: `crate::model::resolve`, `Pin::any`, `Build::order_key`, `fmt_size`, `chip`, `copy_button`
 - Produces:
   - `pub(crate) async fn artifact_page(...)` on route `/a/{group}/{name}`
-  - `pub(crate) fn serving_seqs(builds: &[Build]) -> (Option<u64>, Option<u64>)`
+
+Both pages call `crate::model::resolve` directly rather than wrapping it. It is
+the function clients use, so the marker cannot disagree with what a machine
+receives, and a wrapper would only add a name to mistrust.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2184,15 +2189,6 @@ Expected: FAIL — 404, the route does not exist.
 Add to `src/ui/pages.rs`:
 
 ```rust
-/// Which build serves a version pin, and which serves an unpinned client.
-///
-/// Uses `model::resolve`, the same function the client uses, so the badge can
-/// never disagree with what a machine actually receives.
-pub(crate) fn serving_seqs(builds: &[Build]) -> (Option<u64>, Option<u64>) {
-    let within = crate::model::resolve(builds.iter(), &Pin::any()).map(|b| b.seq);
-    (within, within)
-}
-
 pub(crate) async fn artifact_page(
     session: UiSession,
     State(st): State<AppState>,
@@ -2693,10 +2689,7 @@ git commit -m "Document the manifest, publish, sync and the redesigned UI"
 | §10 deferred | not implemented, by design |
 
 **Known gaps, deliberate:** `/storage` health page and `binstore activate` stay
-deferred per the spec. `serving_seqs` in Task 8 returns a pair whose halves are
-currently equal; it exists so the builds page and artifact page share one
-definition, and the second element becomes distinct if a global-versus-pin
-distinction is ever surfaced separately.
+deferred per the spec.
 
 **Verification points where the plan defers to the code:** Task 8's yank helper,
 Task 9's `SweepReport` field name, and Task 9's fixture `keep_per_version` must

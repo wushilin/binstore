@@ -1,7 +1,8 @@
+# Project manifest. Commit this; it holds no credentials.
 endpoint = "http://127.0.0.1:8899"
 
 [[artifact]]
 group = "tools"
-name = "binstore"
+# name, version and the binary come from Cargo.toml
+pin     = "0.1"
 install = "/usr/local/bin/binstore"
-pin = "0.1"

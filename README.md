@@ -21,13 +21,54 @@ cargo build --release        # produces target/release/binstore
 
 One binary is both server and client, so the store can hold its own binary and update itself.
 
-## Run the server
+## Generate the config files
+
+Four files carry the store's shape: the server config, a machine's client
+config, a user's personal credentials, and a project's manifest. Hand-writing
+them works, but `binstore` can generate all four, minting the random
+`read_token` and hashing the admin password itself so the plaintext password
+never touches a file:
 
 ```sh
-./binstore hash-password 'your-admin-password'    # paste the result into the config
+binstore gen-server-config \
+  --endpoint https://minio.internal:9000 --bucket binarystore --prefix prod \
+  --access-key AKIA... --secret-key ... --admin-password 'change-me'
+# wrote binstore-server.toml
+# mode 0600 — this file contains secrets
+
+binstore gen-client-config \
+  --endpoint https://binstore.internal:8080 --read-token a-long-random-string \
+  --out /etc/binstore/config
+# wrote /etc/binstore/config
+# mode 0600 — this file contains secrets
 ```
 
-`binstore.toml`:
+Every generated file that carries a secret is written mode 0600, and every
+generator refuses to overwrite a path that already exists:
+
+```
+binstore: binstore-server.toml already exists; refusing to overwrite a config that may be in use
+```
+
+That refusal is deliberate, not an oversight. Regenerating a server config
+mints a brand new `read_token`; silently replacing the file a live server
+reads its config from would orphan every machine still presenting the old
+token, and the symptom — fleet-wide 401s — shows up nowhere near the cause.
+Move the old file aside, or point `--out` at a new path, before generating
+again.
+
+`--out -` writes the generated file to stdout instead of to disk, for piping
+into something else. That also puts a `read_token` or an admin password
+straight into your shell's scrollback and history, so it is opt-in and never
+the default.
+
+`gen-credentials` (per-user credentials, see below) and `init` (the project
+manifest, see "Publishing from a Rust project") follow the same two rules.
+
+## Run the server
+
+`binstore-server.toml`, written by `gen-server-config` above — or by hand,
+the fields are the same either way:
 
 ```toml
 [store]
@@ -46,7 +87,7 @@ listen = "0.0.0.0:8080"
 [auth]
 read_token = "a-long-random-string"        # machines, read-only
 admin_user = "admin"
-admin_password_hash = "$argon2id$..."      # from hash-password
+admin_password_hash = "$argon2id$..."      # from gen-server-config, or hash-password
 
 [retention]
 keep_per_version = 20            # per (group, name, arch, version); protected builds are exempt
@@ -54,23 +95,47 @@ sweep_grace_secs = 3600          # never collect a blob younger than this
 ```
 
 ```sh
-./binstore serve --server-config binstore.toml
+./binstore serve --server-config binstore-server.toml
 ```
 
 Exactly one server may run against a prefix — SlateDB is single-writer.
 
+`hash-password` still exists on its own, for pasting a new hash into a config
+you are editing by hand rather than regenerating:
+
+```sh
+./binstore hash-password 'your-admin-password'    # paste the result into admin_password_hash
+```
+
 ## Client setup
 
-`/etc/binstore/config`, mode 0600. It is `key=value` so a shell script can `source` it:
+`gen-client-config` writes `/etc/binstore/config`. Every value is single-quoted
+so the real shell that `client.sh` uses to `source` this file can't expand
+anything inside one — an admin password containing `$`, a backtick or a quote
+survives byte-for-byte:
+
+```sh
+binstore gen-client-config \
+  --endpoint https://binstore.internal:8080 --read-token a-long-random-string \
+  --admin-user admin --admin-password your-admin-password
+# wrote /etc/binstore/config
+# mode 0600 — this file contains secrets
+```
 
 ```
-endpoint=https://binstore.internal:8080
-read_token=a-long-random-string
+# binstore client config. Contains secrets: keep this mode 0600.
+endpoint='https://binstore.internal:8080'
+read_token='a-long-random-string'
 tls_skip_verify=false
-# only needed for push/yank/protect/prune:
-admin_user=admin
-admin_password=your-admin-password
+# Only needed for push/yank/protect/prune.
+admin_user='admin'
+admin_password='your-admin-password'
 ```
+
+Hand-editing works too: it is `key=value`, and quoting is optional for a value
+that doesn't need it — a single quote inside a value cannot be represented at
+all, so `gen-client-config` refuses one rather than writing a file that would
+load back truncated.
 
 ## Daily use
 
@@ -171,6 +236,87 @@ two different builds. Multi-range requests are declined and served whole, as RFC
 `curl -H "Authorization: Bearer $read_token" https://binstore.internal:8080/client.sh` is a complete
 client needing only `curl` and `sha256sum`, with the same commands and exit codes.
 
+### Publishing from a Rust project
+
+`binstore.toml` sits in the repository root and is committed. It names the
+endpoint but never a credential:
+
+```toml
+endpoint = "https://binstore.internal:8080"
+
+[[artifact]]
+group   = "tools"
+pin     = "5.0"
+install = "/usr/local/bin/tlsproxy"
+```
+
+`binstore init --endpoint https://binstore.internal:8080 --group tools` writes
+a starting point like this one, prefilled from `Cargo.toml` when there is one
+in the current directory — same refuse-don't-overwrite and mode rules as the
+other generators (this file isn't a secret, so it's written world-readable,
+mode 0644, meant to be committed).
+
+Name, version and the binary path come from `Cargo.toml` via `cargo metadata`,
+so workspace-inherited versions work.
+
+```sh
+binstore publish              # builds, then publishes
+binstore publish --no-build   # publishes what is already built
+binstore publish --dry-run    # resolves and prints, uploads nothing
+```
+
+A pre-release version such as `1.0.0-rc.1` is refused rather than stripped:
+published as plain `1.0.0` it would outrank the real release.
+
+Credentials resolve by endpoint, so nothing has to stay in sync between the
+manifest and wherever the machine's secrets live:
+
+```toml
+# ~/.config/binstore/credentials.toml, mode 0600 — gen-credentials writes this
+[[store]]
+endpoint       = "https://binstore.internal:8080"
+read_token     = "..."
+admin_user     = "admin"
+admin_password = "..."
+```
+
+```sh
+binstore gen-credentials --endpoint https://binstore.internal:8080 \
+  --admin-user admin --admin-password your-admin-password
+# wrote ~/.config/binstore/credentials.toml
+```
+
+Order: `BINSTORE_*` environment variables, `--config`,
+`~/.config/binstore/credentials.toml`, then `/etc/binstore/config`. First hit
+wins — a machine running `publish` or `sync` needs nothing but its normal
+`/etc/binstore/config`; a developer's laptop typically uses the per-user file
+instead, since `/etc/binstore/config` there would usually not exist.
+
+### Deploying with a manifest
+
+Copy the same file to a server and `binstore sync` installs or updates every
+declared artifact:
+
+```sh
+binstore sync
+case $? in
+  0)     ;;                            # everything current
+  10|11) systemctl restart tlsproxy ;; # something changed
+  *)     echo "sync failed" >&2; exit 1 ;;
+esac
+```
+
+One artifact failing does not stop the others; the exit code reports the worst
+outcome. `suffix = ".new"` stages the download beside the live binary — move
+**both** files, or the next sync re-downloads the same bytes into `.new` all
+over again. Not wrong, since the end state is still correct — just wasteful,
+because sync only ever tracks the suffixed path, and moving just one of the
+pair leaves that tracking either stale or gone:
+
+```sh
+mv tlsproxy.new tlsproxy && mv tlsproxy.new.meta tlsproxy.meta
+```
+
 ## Yank, don't delete
 
 Deleting a bad build cannot fix a fleet. Delete build 130 and the newest becomes 129, but every
@@ -180,9 +326,21 @@ it roll back on their own. `delete` still exists for real cleanup.
 
 ## Web UI
 
-Browse to the server root and sign in with the admin credentials: artifacts, builds (build time
-first, sequence trailing), upload, yank/unyank, keep/unkeep, delete, prune. There is no edit form —
-builds are immutable, and re-pushing a version creates a new build.
+Sign in at the server root. Artifacts collapse to one row each with their
+arches; an artifact opens to its versions, and a version to its builds. The
+filled marker on a row's left rail is the build that pin currently resolves to —
+what your machines receive — and it moves on its own when you yank. Prune shows
+exactly what it would delete before it deletes anything.
+
+Prune's list is usually empty, though, and that's expected: `push` already
+prunes eagerly, every time, right after the upload commits — so retention is
+enforced continuously rather than by a periodic sweep finding a backlog. The
+page still earns its place for two things eager pruning doesn't reach on its
+own: sweeping objects no row references at all, and catching up after you
+lower `keep_per_version` or unprotect a build that had been exempted.
+
+There is no edit form: builds are immutable, and re-pushing a version creates a
+new build.
 
 ## Administration
 
@@ -194,7 +352,9 @@ binstore fsck                                     # missing blobs and orphans, c
 ```
 
 Pruning removes metadata rows, then deletes objects no row references — but never one younger than
-`sweep_grace_secs`, since an upload writes its blob before committing its row.
+`sweep_grace_secs`, since an upload writes its blob before committing its row. `push` already runs
+this after every upload (see the Web UI section), so a manual `prune` mostly matters right after you
+lower `keep_per_version` or unprotect something.
 
 ## Tests
 

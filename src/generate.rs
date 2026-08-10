@@ -18,12 +18,21 @@ pub enum GenError {
     },
     #[error("hashing the admin password: {0}")]
     Hash(String),
-    /// `key=value` is line-oriented and has no escape for these bytes: a
-    /// newline silently splits the value across two "lines" (parse_kv reads
-    /// the fragment before it as the whole value, truncating a secret with
-    /// no error), and a stray CR or NUL is just as unrepresentable. Refusing
-    /// is the only option — there is nothing to encode it as.
-    #[error("{field} cannot go in a key=value file: it contains a newline, carriage return, or NUL byte")]
+    /// Every `client_config` value is emitted single-quoted (`key='value'`)
+    /// so that neither of its two readers — `config::parse_kv`, and the real
+    /// POSIX shell `assets/client.sh` uses to `. "$CONFIG"` this file
+    /// directly — expands anything inside it: `parse_kv` strips exactly one
+    /// matching pair of surrounding quotes with no escape processing, and
+    /// POSIX `.` treats a single-quoted string as fully literal. The two
+    /// agree on every byte except one: a single quote itself has no escape
+    /// inside a single-quoted string on either side, so it cannot be
+    /// represented at all. A newline, CR, or NUL is just as unrepresentable
+    /// for the same reason (there is no way to fit it into one quoted
+    /// `key=value` line both parsers still agree on). Refusing is the only
+    /// option in each case — there is nothing to encode it as.
+    #[error(
+        "{field} cannot go in a key=value file: it contains a newline, carriage return, NUL byte, or single quote"
+    )]
     Unrepresentable { field: &'static str },
 }
 
@@ -129,13 +138,15 @@ pub fn server_config(o: &ServerOpts) -> Result<String, GenError> {
     ))
 }
 
-/// `key=value` is parsed line-by-line, both by `config::parse_kv` and by the
-/// real POSIX shell that `assets/client.sh` uses to `. "$CONFIG"` this file
-/// directly. Neither parser can represent a newline, CR, or NUL inside a
-/// value, so refuse them here rather than write a file that loads back
-/// truncated with no error.
+/// `key=value` is parsed line-by-line both by `config::parse_kv` and by the
+/// real POSIX shell that `assets/client.sh:40` uses to `. "$CONFIG"` this
+/// file directly. Refuse anything neither reader can represent inside a
+/// single-quoted value (see `GenError::Unrepresentable` for why each of
+/// these specifically) rather than write a file that loads back truncated,
+/// mangled, or — for an unquoted `$`, backtick, or embedded quote — evaluated
+/// as live shell syntax.
 fn kv_safe(field: &'static str, value: &str) -> Result<(), GenError> {
-    if value.contains(['\n', '\r', '\0']) {
+    if value.contains(['\n', '\r', '\0', '\'']) {
         return Err(GenError::Unrepresentable { field });
     }
     Ok(())
@@ -153,16 +164,21 @@ pub fn client_config(o: &ClientOpts) -> Result<String, GenError> {
 
     let mut s = String::from(
         "# binstore client config. Contains secrets: keep this mode 0600.\n\
-         # key=value so a shell script can source it.\n",
+         # key=value so a shell script can source it. Values are\n\
+         # single-quoted so `$`, backticks and quotes inside them are never\n\
+         # expanded — assets/client.sh sources this file with a real shell.\n",
     );
-    s.push_str(&format!("endpoint={}\n", o.endpoint));
-    s.push_str(&format!("read_token={}\n", o.read_token));
+    // Single-quoted: `parse_kv` strips exactly one matching pair of quotes
+    // with no escape processing, and POSIX `.` treats a single-quoted string
+    // as fully literal, so the two readers agree on every byte.
+    s.push_str(&format!("endpoint='{}'\n", o.endpoint));
+    s.push_str(&format!("read_token='{}'\n", o.read_token));
     s.push_str(&format!("tls_skip_verify={}\n", o.tls_skip_verify));
     match (&o.admin_user, &o.admin_password) {
         (Some(u), Some(p)) => {
             s.push_str("# Only needed for push/yank/protect/prune.\n");
-            s.push_str(&format!("admin_user={u}\n"));
-            s.push_str(&format!("admin_password={p}\n"));
+            s.push_str(&format!("admin_user='{u}'\n"));
+            s.push_str(&format!("admin_password='{p}'\n"));
         }
         // Half a pair authenticates nothing; emit it commented so the shape is
         // visible without producing a config that half-works.
@@ -515,18 +531,11 @@ mod tests {
     }
 
     #[test]
-    fn client_config_accepts_and_round_trips_quotes_backslashes_and_a_mid_value_tab() {
-        // Newline/CR/NUL are refused above; everything key=value CAN
-        // represent must still round-trip through binstore's own loader
-        // (`config::parse_kv`) unchanged — confirming the file "stays
-        // sourceable" in the sense that matters here: loadable, not silently
-        // truncated. Note this checks binstore's own parser only.
-        // `assets/client.sh` sources this file with a real POSIX shell,
-        // which additionally treats a stray '"', '$', backtick etc. as shell
-        // syntax; that broader shell-metacharacter risk is real (confirmed
-        // separately with `sh -c '. file'`) but is not what this task's
-        // newline/CR/NUL fix closes, and is out of this task's scope.
-        let tricky = "has \"quotes\" and a\\backslash and a mid\tvalue tab";
+    fn client_config_round_trips_a_shell_dangerous_password_through_binstores_own_loader() {
+        // A password containing '"', '$', a backtick and a tab — everything
+        // single-quoting is meant to neutralize — must come back byte-for-
+        // byte through binstore's own parser, not just avoid an error.
+        let tricky = "has \"quotes\", a$dollar, a`backtick`, and a\tmid-value tab";
         let o = ClientOpts {
             endpoint: "https://x".into(),
             read_token: "tok".into(),
@@ -540,6 +549,96 @@ mod tests {
         std::fs::write(&p, &text).unwrap();
         let parsed = crate::config::ClientConfig::load(&p).unwrap();
         assert_eq!(parsed.admin_password.as_deref(), Some(tricky), "{text}");
+    }
+
+    #[test]
+    fn client_config_round_trips_a_shell_dangerous_password_through_a_real_shell() {
+        // The property that actually matters: assets/client.sh:40 does
+        // `. "$CONFIG"` with a real POSIX shell, not just binstore's own
+        // parser. A parse-only test would not have caught the bug this round
+        // fixes — the file must come back unexpanded when a real shell
+        // actually sources it, not merely when re-parsed by parse_kv.
+        let tricky = "$(whoami)`id`\"$USER\"";
+        let o = ClientOpts {
+            endpoint: "https://x".into(),
+            read_token: "tok".into(),
+            tls_skip_verify: false,
+            admin_user: Some("admin".into()),
+            admin_password: Some(tricky.into()),
+        };
+        let text = client_config(&o).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config");
+        std::fs::write(&p, &text).unwrap();
+
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                ". \"{}\"; printf %s \"$admin_password\"",
+                p.display()
+            ))
+            .output()
+            .expect("sh must be on PATH to run this check");
+        assert!(
+            out.status.success(),
+            "sourcing the generated file failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            tricky,
+            "a real shell expanded something inside the quoted value; generated file:\n{text}"
+        );
+    }
+
+    #[test]
+    fn client_config_refuses_a_single_quote_and_names_the_field() {
+        // A single quote is the one byte single-quoting itself cannot
+        // represent — neither `parse_kv` nor POSIX `.` has an escape for it
+        // inside a single-quoted string.
+        let o = ClientOpts {
+            endpoint: "https://x".into(),
+            read_token: "tok".into(),
+            tls_skip_verify: false,
+            admin_user: None,
+            admin_password: Some("it's a secret".into()),
+        };
+        let err = client_config(&o).unwrap_err();
+        assert!(err.to_string().contains("admin_password"), "{err}");
+    }
+
+    /// Same spirit as `config::tests::sidecar_is_shell_sourceable`: walk
+    /// every non-comment line and check the property that actually keeps the
+    /// file safe to source, rather than re-testing one hand-picked value.
+    /// Sidecar values stay bare because they are restricted-charset by
+    /// construction (`Ident`, hex, integers); client-config values are
+    /// free-form operator input, so the equivalent property here is
+    /// "single-quoted", not "no special characters".
+    #[test]
+    fn client_config_values_are_always_single_quoted_or_a_bare_boolean() {
+        let o = ClientOpts {
+            endpoint: "https://x:8080".into(),
+            read_token: "tok$with`stuff".into(),
+            tls_skip_verify: true,
+            admin_user: Some("admin".into()),
+            admin_password: Some("p@ss\"word".into()),
+        };
+        let text = client_config(&o).unwrap();
+        for line in text.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let (k, v) = line.split_once('=').expect("every line is key=value");
+            assert!(!k.contains(' '), "key {k:?} has a space");
+            if k == "tls_skip_verify" {
+                assert!(v == "true" || v == "false", "{k}={v:?}");
+            } else {
+                assert!(
+                    v.len() >= 2 && v.starts_with('\'') && v.ends_with('\''),
+                    "value for {k} is not single-quoted: {v:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -241,6 +241,20 @@ pub struct Sidecar {
     pub source: String,
 }
 
+/// Characters a POSIX shell treats specially. `assets/client.sh`'s
+/// `cmd_update` sources a sidecar directly (`. "$meta"`), same as it does the
+/// client config, so any field that can carry one of these is exposed to the
+/// same class of corruption/expansion bug `generate::client_config` guards
+/// against with single-quoting. Every `Sidecar` field except `source` is
+/// `Ident`/`Version`/`Pin`-validated, a server-computed hex digest, or an
+/// integer, and provably cannot contain any of these; `source` is a plain
+/// `String` copied verbatim from the caller's own configured endpoint
+/// (`ClientConfig`'s `endpoint`, or a project manifest's `endpoint`), so it
+/// is the one field this actually needs to check.
+fn shell_unsafe(v: &str) -> bool {
+    v.contains(|c: char| c.is_whitespace() || "$`\"'\\;&|<>()".contains(c))
+}
+
 impl Sidecar {
     /// Conventional sidecar path for a binary: `tlsproxy` -> `tlsproxy.meta`.
     pub fn path_for(binary: &Path) -> PathBuf {
@@ -332,6 +346,20 @@ impl Sidecar {
     }
 
     pub fn write(&self, path: &Path) -> Result<(), ConfigError> {
+        // `source` is the one field not restricted to a safe charset by
+        // construction (see `shell_unsafe`); refuse rather than write a
+        // sidecar that `assets/client.sh`'s `. "$meta"` could later expand.
+        if shell_unsafe(&self.source) {
+            return Err(ConfigError::Invalid {
+                path: path.into(),
+                key: "source",
+                reason: format!(
+                    "{:?} contains a character a POSIX shell treats specially; \
+                     assets/client.sh sources this file directly with `. \"$meta\"`",
+                    self.source
+                ),
+            });
+        }
         std::fs::write(path, self.render()).map_err(|source| ConfigError::Io {
             path: path.into(),
             source,
@@ -369,7 +397,9 @@ mod tests {
     #[test]
     fn sidecar_is_shell_sourceable() {
         // Every line must be a bare key=value with no spaces around '=' and no
-        // shell metacharacters, so `source tlsproxy.meta` works.
+        // shell metacharacters, so `. tlsproxy.meta` works. Uses the same
+        // `shell_unsafe` check `Sidecar::write` enforces on `source`, so this
+        // test and that guard cannot silently drift apart.
         for line in sidecar().render().lines() {
             let (k, v) = line.split_once('=').expect("every line is key=value");
             assert!(!k.contains(' '), "key {k:?} has a space");
@@ -378,11 +408,34 @@ mod tests {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 "key {k:?} is not a valid shell identifier"
             );
-            assert!(
-                !v.contains(|c: char| c.is_whitespace() || "$`\"'\\;&|<>()".contains(c)),
-                "value {v:?} needs quoting"
-            );
+            assert!(!shell_unsafe(v), "value {v:?} needs quoting");
         }
+    }
+
+    /// `group`/`name`/`arch` are `Ident`-validated, `version`/`pin` parse
+    /// from a restricted grammar, `sha256`/`md5` are server-computed hex
+    /// digests, and `build`/`build_time_ms`/`size` are integers — none of
+    /// those can carry a shell metacharacter. `source` is a plain `String`
+    /// copied from the caller's own configured endpoint, so it is the one
+    /// field that must be checked at write time rather than assumed safe.
+    #[test]
+    fn write_refuses_a_source_a_real_shell_would_expand() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.meta");
+        let mut s = sidecar();
+        s.source = "https://x/$(whoami)".into();
+        let err = s.write(&p).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid { .. }), "{err}");
+        assert!(err.to_string().contains("source"), "{err}");
+        assert!(!p.exists(), "a refused sidecar must not be written at all");
+    }
+
+    #[test]
+    fn write_accepts_an_ordinary_endpoint_as_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.meta");
+        sidecar().write(&p).unwrap();
+        assert!(p.exists());
     }
 
     #[test]

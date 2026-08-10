@@ -117,10 +117,25 @@ impl Server {
 /// `HOME` points at a scratch directory and every `BINSTORE_*` variable is
 /// cleared, so a developer's own `~/.config/binstore/credentials.toml` or a
 /// stray `BINSTORE_READ_TOKEN` cannot decide the result of a credential test.
+/// `publish` shells out to cargo, and cargo and rustup live under `HOME` too.
+/// Pin their directories to the real ones before `HOME` moves, or moving it
+/// turns "cargo metadata" into "rustup could not choose a version of cargo".
+fn preserve_toolchain_paths(cmd: &mut Command) {
+    let Some(real_home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    for (var, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        if std::env::var_os(var).is_none() {
+            cmd.env(var, real_home.join(dir));
+        }
+    }
+}
+
 fn binstore(dir: &Path, args: &[&str]) -> Output {
     let home = dir.join(".home");
     std::fs::create_dir_all(&home).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_binstore"));
+    preserve_toolchain_paths(&mut cmd);
     cmd.current_dir(dir)
         .args(args)
         .env("HOME", &home)

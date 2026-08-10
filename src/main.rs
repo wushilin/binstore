@@ -162,6 +162,82 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Write a server config, minting a read token and hashing the admin password.
+    GenServerConfig {
+        #[arg(long, default_value = "binstore-server.toml")]
+        out: PathBuf,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        bucket: String,
+        #[arg(long, default_value = "")]
+        prefix: String,
+        #[arg(long)]
+        access_key: String,
+        #[arg(long)]
+        secret_key: String,
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        #[arg(long, default_value_t = true)]
+        path_style: bool,
+        #[arg(long)]
+        tls_skip_verify: bool,
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        listen: String,
+        #[arg(long, default_value = "admin")]
+        admin_user: String,
+        #[arg(long)]
+        admin_password: String,
+        #[arg(long, default_value_t = 20)]
+        keep_per_version: usize,
+        #[arg(long, default_value_t = 3600)]
+        sweep_grace_secs: u64,
+    },
+    /// Write a machine client config.
+    GenClientConfig {
+        #[arg(long, default_value = "/etc/binstore/config")]
+        out: PathBuf,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        read_token: String,
+        #[arg(long)]
+        tls_skip_verify: bool,
+        #[arg(long)]
+        admin_user: Option<String>,
+        #[arg(long)]
+        admin_password: Option<String>,
+    },
+    /// Write the per-user credentials file for one endpoint.
+    GenCredentials {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        read_token: Option<String>,
+        #[arg(long)]
+        admin_user: Option<String>,
+        #[arg(long)]
+        admin_password: Option<String>,
+        #[arg(long)]
+        tls_skip_verify: bool,
+    },
+    /// Write a project manifest, prefilled from Cargo.toml when there is one.
+    Init {
+        #[arg(long, default_value = "binstore.toml")]
+        out: PathBuf,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        install: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+    },
 }
 
 fn detect_arch() -> String {
@@ -266,6 +342,20 @@ fn cargo_build(
         anyhow::bail!("cargo build failed; nothing was published");
     }
     Ok(())
+}
+
+/// Write a generated file, or print it when `--out -` was given.
+fn emit(out: &std::path::Path, body: &str, secret: bool) -> anyhow::Result<ExitCode> {
+    if out.as_os_str() == "-" {
+        print!("{body}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    binstore::r#gen::write_new(out, body, secret)?;
+    println!("wrote {}", out.display());
+    if secret {
+        println!("mode 0600 — this file contains secrets");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[tokio::main]
@@ -607,6 +697,57 @@ async fn run() -> anyhow::Result<ExitCode> {
                 }
             }
             Ok(ExitCode::from(client::aggregate(&results) as u8))
+        }
+
+        Command::GenServerConfig {
+            out, endpoint, bucket, prefix, access_key, secret_key, region,
+            path_style, tls_skip_verify, listen, admin_user, admin_password,
+            keep_per_version, sweep_grace_secs,
+        } => {
+            let o = binstore::r#gen::ServerOpts {
+                endpoint, bucket, prefix, access_key, secret_key, region,
+                path_style, tls_skip_verify, listen, admin_user, admin_password,
+                keep_per_version, sweep_grace_secs,
+            };
+            let text = binstore::r#gen::server_config(&o)?;
+            emit(&out, &text, true)
+        }
+
+        Command::GenClientConfig {
+            out, endpoint, read_token, tls_skip_verify, admin_user, admin_password,
+        } => {
+            let o = binstore::r#gen::ClientOpts {
+                endpoint, read_token, tls_skip_verify, admin_user, admin_password,
+            };
+            emit(&out, &binstore::r#gen::client_config(&o), true)
+        }
+
+        Command::GenCredentials {
+            out, endpoint, read_token, admin_user, admin_password, tls_skip_verify,
+        } => {
+            let path = match out {
+                Some(p) => p,
+                None => manifest::user_credentials_path()
+                    .ok_or_else(|| anyhow::anyhow!("HOME is not set; pass --out"))?,
+            };
+            let o = binstore::r#gen::CredOpts {
+                endpoint, read_token, admin_user, admin_password, tls_skip_verify,
+            };
+            emit(&path, &binstore::r#gen::credentials(&o), true)
+        }
+
+        Command::Init { out, endpoint, group, name, install, pin } => {
+            let cwd = std::env::current_dir()?;
+            let pkg = binstore::cargo::run_metadata(&cwd).ok();
+            let name = name.or_else(|| pkg.as_ref().map(|p| p.name.clone()));
+            let install = install.or_else(|| {
+                name.as_ref().map(|n| format!("/usr/local/bin/{n}"))
+            });
+            let o = binstore::r#gen::ManifestOpts {
+                endpoint, group, name, install, pin,
+            };
+            // Not a secret: this file is meant to be committed.
+            emit(&out, &binstore::r#gen::project_manifest(&o), false)
         }
     }
 }

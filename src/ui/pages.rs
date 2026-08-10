@@ -1,4 +1,6 @@
-use super::{chip, copy_button, error_page, esc, fmt_size, page};
+use super::{
+    chip, copy_button, error_page, esc, fmt_size, page, serving_any_badge, serving_version_badge,
+};
 use crate::api::AppState;
 use crate::auth::UiSession;
 use crate::model::{Build, Coords, Ident, Pin, Version};
@@ -260,22 +262,37 @@ pub(super) async fn builds_page(
         Ok(_) => version.parse().unwrap_or_default(),
         Err(_) => Pin::any(),
     };
-    let builds = match st.store.list_builds(&c, &pin).await {
+    // Every build of this arch, not just this version: "what my machines pull"
+    // is an arch-wide question, and answering it from the page's own version
+    // pin gave the newest 5.0.0 build the same marker it would get on the
+    // 5.0.1 page — an operator reading it can yank the wrong build.
+    let arch_builds = match st.store.list_builds(&c, &Pin::any()).await {
         Ok(b) => b,
         Err(e) => return error_page(&session.user, &e.to_string()),
     };
+    let builds: Vec<Build> = arch_builds.iter().filter(|b| b.version == v).cloned().collect();
 
     let now = crate::now_ms();
-    // What a client pinned to exactly this version (any seq) would resolve to —
-    // computed with the same function the client uses, so the marker cannot
-    // disagree with what a machine actually receives.
-    let live_seq = crate::model::resolve(builds.iter(), &pin).map(|b| b.seq);
+    // Both computed with `crate::model::resolve`, the function a real client
+    // uses, so neither marker can claim something a pull would not do.
+    let version_live = crate::model::resolve(builds.iter(), &pin).map(|b| b.seq);
+    let arch_live = crate::model::resolve(arch_builds.iter(), &Pin::any()).map(|b| b.order_key());
     let mut rows = String::new();
     for b in &builds {
+        let is_version_live = Some(b.seq) == version_live;
+        let is_arch_live = Some(b.order_key()) == arch_live;
         // A yanked build can never be "live"; the rail says which state it's in
         // instead — "kept" is the only flag still worth a chip of its own.
-        let flags = if b.protected { chip("kept", "kept") } else { String::new() };
-        let class = if Some(b.seq) == live_seq {
+        let flags = format!(
+            "{}{}{}",
+            if is_version_live { serving_version_badge(&v) } else { String::new() },
+            if is_arch_live { serving_any_badge(c.arch.as_str()) } else { String::new() },
+            if b.protected { chip("kept", "kept") } else { String::new() },
+        );
+        // The filled rail means one thing across the whole UI: what an unpinned
+        // client receives. Winning inside a superseded version is a weaker
+        // claim, and it is the badge's job to say so in words.
+        let class = if is_arch_live {
             "is-live"
         } else if b.yanked {
             "is-dead"
@@ -349,7 +366,7 @@ pub(super) async fn builds_page(
     } else {
         format!(
             r#"<table><thead><tr><th>Build time</th><th>Build</th><th>Size</th><th>SHA-256</th>
-<th>Flags</th><th>Actions</th><th>Seq</th></tr></thead><tbody>{rows}</tbody></table>"#
+<th>State</th><th>Actions</th><th>Seq</th></tr></thead><tbody>{rows}</tbody></table>"#
         )
     };
 
@@ -367,7 +384,10 @@ pub(super) async fn builds_page(
     let body = format!(
         r#"<p class="dim" style="font-size:.85rem"><a href="/">artifacts</a> / <a href="/a/{g}/{n}">{n}</a> / {a} / {v}</p>
 <h1>{n} {v} <span class="dim">{a}</span></h1>
-<div class="panel">{table}</div>
+<div class="panel">
+<div class="eyebrow">Builds<span class="spacer"></span>
+<span>serving {v} = what a client pinned to {v} gets · serving * = what an unpinned client gets</span></div>
+{table}</div>
 <div class="panel">
 <div class="eyebrow">Install<span class="spacer"></span>{copy}</div>
 <div class="row"><code class="mono">{cmd}</code></div>
@@ -464,11 +484,19 @@ pub(super) async fn artifact_page(
         } else {
             ""
         };
+        // The same two badges the per-version page carries, so an operator sees
+        // one vocabulary across both: `serving {version}` is what a pinned
+        // client gets, `serving *` is what an unpinned one gets.
+        let badges = format!(
+            "{}{}",
+            live.map(|_| serving_version_badge(&version)).unwrap_or_default(),
+            if is_live { serving_any_badge(arch.as_str()) } else { String::new() },
+        );
         rows.push_str(&format!(
             r#"<tr class="{class}"><td class="rail"><span class="dot"></span></td>
 <td><a class="mono" href="/a/{g}/{n}/{a}/{v}">{v}</a></td>
 <td>{arch_chip}</td>
-<td class="mono id">{serving}</td>
+<td class="mono id">{serving} {badges}</td>
 <td class="mono">{when}<span class="dim"> · {age}</span></td>
 <td class="num dim">{count}</td></tr>"#,
             class = class,
@@ -477,6 +505,7 @@ pub(super) async fn artifact_page(
             a = esc(arch.as_str()),
             v = esc(&version.to_string()),
             arch_chip = chip("arch", arch.as_str()),
+            badges = badges,
             serving = live
                 .map(|b| esc(&b.full_id()))
                 .unwrap_or_else(|| chip("dead", "all yanked")),
@@ -495,7 +524,7 @@ pub(super) async fn artifact_page(
 <h1>{n} <span class="dim">{g}</span></h1>
 <div class="panel">
 <div class="eyebrow">Versions<span class="spacer"></span>
-<span>filled marker = what an unpinned client receives</span></div>
+<span>serving X = what a client pinned to X receives · serving * = what an unpinned client receives</span></div>
 <table><thead><tr><th class="rail"></th><th>Version</th><th>Arch</th>
 <th>Serving</th><th>Newest build</th><th class="num">Builds</th></tr></thead>
 <tbody>{rows}</tbody></table>

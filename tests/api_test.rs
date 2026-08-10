@@ -901,8 +901,24 @@ async fn a_build_page_offers_a_copyable_install_command() {
     assert!(html.contains("binstore get"), "the command must be ready to paste");
 }
 
+/// The index's serving cell for one arch: from that arch's chip to the end of
+/// the `<div>` wrapping it.
+///
+/// Four independent `contains()` calls over the whole page cannot tell "amd64
+/// serves 5.0.1.1" from "the page mentions amd64 somewhere and 5.0.1.1
+/// somewhere else" — a page that paired every arch with the wrong build would
+/// pass, and `"amd64"` is free anyway because the upload form hardcodes it.
+fn index_serving_cell<'a>(html: &'a str, arch: &str) -> &'a str {
+    let open = format!(r#"<div><span class="chip arch">{arch}</span>"#);
+    let start = html
+        .find(&open)
+        .unwrap_or_else(|| panic!("no serving cell for {arch} in:\n{html}"));
+    let rest = &html[start + open.len()..];
+    &rest[..rest.find("</div>").expect("unterminated serving cell")]
+}
+
 #[tokio::test]
-async fn index_serving_cell_names_the_arch_when_more_than_one_exists() {
+async fn index_serving_cell_pairs_each_arch_with_its_own_build() {
     // seq is only comparable within one (group, name, arch, version); sorting
     // builds across arches together and rendering `full_id()` with no arch
     // silently presents one arch's build as if it were the whole artifact's.
@@ -911,14 +927,105 @@ async fn index_serving_cell_names_the_arch_when_more_than_one_exists() {
     s.push_at("tools", "tlsproxy", "arm64", "5.0.2", "b").await;
 
     let html = s.ui_get("/").await;
+    let amd = index_serving_cell(&html, "amd64");
+    let arm = index_serving_cell(&html, "arm64");
+
+    assert!(amd.contains("5.0.1.1"), "amd64's cell must name its own build: {amd}");
     assert!(
-        html.contains("amd64") && html.contains("5.0.1.1"),
-        "amd64's own serving build must be identifiable, got:\n{html}"
+        !amd.contains("5.0.2.1"),
+        "amd64's cell must not carry arm64's build: {amd}"
+    );
+    assert!(arm.contains("5.0.2.1"), "arm64's cell must name its own build: {arm}");
+    assert!(
+        !arm.contains("5.0.1.1"),
+        "arm64's cell must not carry amd64's build: {arm}"
+    );
+}
+
+/// Spec §6.2: the badge has to say, in words, which of the two claims it is
+/// making. `serving 5.0.0` is "what a client pinned to 5.0.0 gets"; only
+/// `serving *` is "what my machines pull". The page used to compute its live
+/// row from its own version pin, so the newest 5.0.0 build was marked exactly
+/// as the newest 5.0.1 build — an operator reading that yanks the wrong one.
+#[tokio::test]
+async fn a_superseded_versions_newest_build_never_claims_to_be_what_machines_pull() {
+    let s = server().await;
+    s.push("5.0.0", "old").await;
+    s.push("5.0.1", "new").await;
+
+    let old = s.ui_get("/a/tools/tlsproxy/amd64/5.0.0").await;
+    let row = build_row(&old, "5.0.0.1");
+    assert!(
+        row.contains("serving 5.0.0"),
+        "it is still what a client pinned to 5.0.0 receives: {row}"
     );
     assert!(
-        html.contains("arm64") && html.contains("5.0.2.1"),
-        "arm64's own serving build must be identifiable, got:\n{html}"
+        !row.contains("serving *"),
+        "5.0.1 exists, so nothing here is what an unpinned client receives: {row}"
     );
+    assert!(
+        !row.contains("is-live"),
+        "the filled rail means 'what machines pull' everywhere else in this UI: {row}"
+    );
+
+    let new = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    let row = build_row(&new, "5.0.1.1");
+    assert!(row.contains("serving 5.0.1"), "{row}");
+    assert!(row.contains("serving *"), "this is the arch-wide winner: {row}");
+    assert!(
+        row.contains(r#"aria-label="what an unpinned amd64 client receives""#),
+        "a coloured dot says nothing to a screen reader: {row}"
+    );
+}
+
+/// The same two badges, with the same meaning, on the artifact page.
+#[tokio::test]
+async fn the_artifact_page_distinguishes_the_two_serving_claims() {
+    let s = server().await;
+    s.push("5.0.0", "old").await;
+    s.push("5.0.1", "new").await;
+
+    let html = s.ui_get("/a/tools/tlsproxy").await;
+    let rows: Vec<&str> = html.split("<tr").collect();
+    let row_for = |v: &str| {
+        rows.iter()
+            .find(|r| r.contains(&format!("{v}.1")))
+            .unwrap_or_else(|| panic!("no row for {v} in:\n{html}"))
+            .to_string()
+    };
+    let old = row_for("5.0.0");
+    assert!(old.contains("serving 5.0.0"), "{old}");
+    assert!(!old.contains("serving *"), "5.0.1 supersedes it: {old}");
+    let new = row_for("5.0.1");
+    assert!(new.contains("serving 5.0.1") && new.contains("serving *"), "{new}");
+}
+
+/// A yanked build is what an unpinned client stops receiving, so the badge has
+/// to move with the yank rather than stay on the newest row.
+#[tokio::test]
+async fn yanking_the_arch_winner_moves_the_unpinned_badge_to_the_next_build() {
+    let s = server().await;
+    s.push("5.0.0", "old").await;
+    s.push("5.0.1", "new").await;
+    s.yank("tools", "tlsproxy", "amd64", "5.0.1", 1).await;
+
+    let old = s.ui_get("/a/tools/tlsproxy/amd64/5.0.0").await;
+    let row = build_row(&old, "5.0.0.1");
+    assert!(
+        row.contains("serving *"),
+        "with 5.0.1 yanked, 5.0.0.1 is what an unpinned client receives: {row}"
+    );
+
+    let new = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
+    let row = build_row(&new, "5.0.1.1");
+    assert!(!row.contains("serving"), "a yanked build serves nothing: {row}");
+}
+
+/// One `<tr>` of a build table, found by the build id it carries.
+fn build_row<'a>(html: &'a str, full_id: &str) -> &'a str {
+    html.split("<tr")
+        .find(|r| r.contains(&format!(r#"class="mono id">{full_id}<"#)))
+        .unwrap_or_else(|| panic!("no row for build {full_id} in:\n{html}"))
 }
 
 #[tokio::test]

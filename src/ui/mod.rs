@@ -49,6 +49,39 @@ pub(crate) fn chip(class: &str, label: &str) -> String {
     format!(r#"<span class="chip {class}">{}</span>"#, esc(label))
 }
 
+/// The marker this UI exists for: which build a machine actually receives.
+///
+/// It carries text, a `title` and an `aria-label`, because a coloured rail and
+/// a dot say nothing to a screen reader — or to an operator who has not read
+/// the legend, which is exactly the operator about to yank something.
+pub(crate) fn serving_badge(label: &str, explanation: &str) -> String {
+    format!(
+        r#"<span class="chip live" title="{e}" aria-label="{e}">{l}</span>"#,
+        e = esc(explanation),
+        l = esc(label)
+    )
+}
+
+/// `serving {version}`: the winner within one version, i.e. what a client
+/// pinned to that version receives. Says nothing about unpinned clients — the
+/// newest build of 5.0.0 is still only the newest build of 5.0.0 once 5.0.1
+/// exists.
+pub(crate) fn serving_version_badge(version: &crate::model::Version) -> String {
+    serving_badge(
+        &format!("serving {version}"),
+        &format!("what a client pinned to {version} receives"),
+    )
+}
+
+/// `serving *`: the winner for the whole arch, i.e. what an unpinned client
+/// receives. A row can carry both badges; this one is the stronger claim.
+pub(crate) fn serving_any_badge(arch: &str) -> String {
+    serving_badge(
+        "serving *",
+        &format!("what an unpinned {arch} client receives"),
+    )
+}
+
 pub(crate) fn copy_button(value: &str) -> String {
     format!(
         r#"<button class="copy" data-copy="{}" title="Copy">copy</button>"#,

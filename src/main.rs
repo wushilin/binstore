@@ -18,9 +18,14 @@ use std::sync::Arc;
 #[derive(Parser)]
 #[command(name = "binstore", version, about = "Self-hosted binary store")]
 struct Cli {
-    /// Client config (endpoint and credentials).
-    #[arg(long, global = true, default_value = "/etc/binstore/config")]
-    config: PathBuf,
+    /// Client config (endpoint and credentials). Defaults to
+    /// /etc/binstore/config, which is also the last credential tier.
+    ///
+    /// Optional rather than defaulted so the machine-wide file can stay the
+    /// tier the spec describes: consulted last, after the per-user credentials
+    /// file, unless the operator named it explicitly.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -30,7 +35,11 @@ struct Cli {
 enum Command {
     /// Run the server.
     Serve {
-        #[arg(long, default_value = "binstore.toml")]
+        /// Server config. Deliberately not `binstore.toml`: that name is the
+        /// project manifest, a different schema entirely, so sharing it made
+        /// `binstore init` followed by `binstore serve` fail with
+        /// "missing field `store`". Matches `gen-server-config --out`.
+        #[arg(long, default_value = "binstore-server.toml")]
         server_config: PathBuf,
     },
     /// Generate an argon2 hash for `admin_password_hash`.
@@ -255,6 +264,16 @@ fn coords(group: &str, name: &str, arch: &Option<String>) -> anyhow::Result<Coor
     })
 }
 
+/// The machine-wide client config: the default for commands that read no
+/// manifest, and the last credential tier for those that do.
+const MACHINE_CONFIG: &str = "/etc/binstore/config";
+
+fn config_path(explicit: &Option<PathBuf>) -> PathBuf {
+    explicit
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(MACHINE_CONFIG))
+}
+
 fn client_for(path: &std::path::Path) -> anyhow::Result<Client> {
     let cfg = ClientConfig::load(path)?;
     let admin = match (&cfg.admin_user, &cfg.admin_password) {
@@ -288,18 +307,42 @@ fn load_manifest(explicit: &Option<PathBuf>) -> anyhow::Result<Manifest> {
     Ok(manifest::load(&path)?)
 }
 
+/// Read a `key=value` client config as a credential source bound to the
+/// endpoint that file itself declares.
+///
+/// An absent or unreadable file is not an error: it just means this tier is
+/// not configured on this machine, and the next one gets its turn.
+fn endpoint_credentials(path: &std::path::Path) -> Option<manifest::EndpointCredentials> {
+    let c = ClientConfig::load(path).ok()?;
+    Some(manifest::EndpointCredentials {
+        endpoint: c.endpoint.clone(),
+        credentials: Credentials {
+            read_token: c.read_token,
+            admin: match (c.admin_user, c.admin_password) {
+                (Some(u), Some(p)) => Some((u, p)),
+                _ => None,
+            },
+            source: path.display().to_string(),
+            tls_skip_verify: c.tls_skip_verify,
+        },
+    })
+}
+
 /// Build a `Client` for a manifest's endpoint, resolving credentials through
 /// the documented chain.
-fn client_for_manifest(m: &Manifest, config: &std::path::Path) -> anyhow::Result<Client> {
-    let explicit = ClientConfig::load(config).ok().map(|c| Credentials {
-        read_token: c.read_token.clone(),
-        admin: match (&c.admin_user, &c.admin_password) {
-            (Some(u), Some(p)) => Some((u.clone(), p.clone())),
-            _ => None,
-        },
-        source: config.display().to_string(),
-        tls_skip_verify: c.tls_skip_verify,
-    });
+///
+/// Every file tier is carried with the endpoint it declares, because the
+/// manifest is committed and repo-controlled: without that binding, cloning a
+/// repo — or merging a one-line PR that edits `endpoint =` — is enough to send
+/// this machine's admin password to a host of the author's choosing.
+fn client_for_manifest(m: &Manifest, config: &Option<PathBuf>) -> anyhow::Result<Client> {
+    let explicit = config.as_deref().and_then(endpoint_credentials);
+    // Only when `--config` was not given, or this file would be both the
+    // second tier and the fourth.
+    let machine = match config {
+        Some(_) => None,
+        None => endpoint_credentials(std::path::Path::new(MACHINE_CONFIG)),
+    };
 
     let user_file = match manifest::user_credentials_path() {
         Some(p) => manifest::load_user_credentials(&p)?,
@@ -311,10 +354,9 @@ fn client_for_manifest(m: &Manifest, config: &std::path::Path) -> anyhow::Result
         env: &env,
         explicit,
         user_file,
-        machine: None,
+        machine,
     };
-    let endpoint =
-        std::env::var("BINSTORE_ENDPOINT").unwrap_or_else(|_| m.endpoint.clone());
+    let endpoint = std::env::var("BINSTORE_ENDPOINT").unwrap_or_else(|_| m.endpoint.clone());
     let creds = manifest::resolve_credentials(&endpoint, &sources)?;
     Ok(Client::new(
         &endpoint,
@@ -415,7 +457,16 @@ async fn run() -> anyhow::Result<ExitCode> {
         } => {
             let c = coords(&group, &name, &arch)?;
             let pin: Pin = pin.parse()?;
-            let client = client_for(&cli.config)?;
+            let config = config_path(&cli.config);
+            let meta_path = client::sidecar_path(&output);
+            let source = endpoint_of(&config);
+            // Before anything is installed: a `source` the sidecar writer will
+            // refuse must not first leave a binary on disk with no sidecar,
+            // where `update` says to run `get` and `get` fails identically
+            // forever.
+            Sidecar::check_source(&source, &meta_path)?;
+
+            let client = client_for(&config)?;
             let build = match client.resolve(&c, &pin).await {
                 Ok(b) => b,
                 Err(e) => return Ok(report(e)),
@@ -435,8 +486,7 @@ async fn run() -> anyhow::Result<ExitCode> {
                     return Ok(report(e));
                 }
             }
-            Sidecar::from_build(&build, pin, endpoint_of(&cli.config))
-                .write(&client::sidecar_path(&output))?;
+            Sidecar::from_build(&build, pin, source).write(&meta_path)?;
 
             if already {
                 println!("{} {} already current", name, build.full_id());
@@ -456,7 +506,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             path,
             build,
             previous,
-        } => update(&cli.config, &path, build, previous).await,
+        } => update(&config_path(&cli.config), &path, build, previous).await,
 
         Command::Push {
             group,
@@ -467,7 +517,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         } => {
             let c = coords(&group, &name, &arch)?;
             let v: Version = version.parse()?;
-            let client = client_for(&cli.config)?;
+            let client = client_for(&config_path(&cli.config))?;
             match client.push_file(&c, &v, &file).await {
                 Ok(out) => {
                     let seq = out["build"]["seq"].as_u64().unwrap_or(0);
@@ -499,7 +549,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             arch,
             pin,
         } => {
-            let client = client_for(&cli.config)?;
+            let client = client_for(&config_path(&cli.config))?;
             match (group, name) {
                 (Some(g), Some(n)) => {
                     let c = coords(&g, &n, &arch)?;
@@ -529,7 +579,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             undo,
         } => {
             let c = coords(&group, &name, &arch)?;
-            let client = client_for(&cli.config)?;
+            let client = client_for(&config_path(&cli.config))?;
             match client
                 .set_flag(&c, &version.parse()?, build, "yank", !undo)
                 .await
@@ -555,7 +605,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             undo,
         } => {
             let c = coords(&group, &name, &arch)?;
-            let client = client_for(&cli.config)?;
+            let client = client_for(&config_path(&cli.config))?;
             match client
                 .set_flag(&c, &version.parse()?, build, "protect", !undo)
                 .await
@@ -573,7 +623,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Prune { keep, dry_run } => {
-            let client = client_for(&cli.config)?;
+            let client = client_for(&config_path(&cli.config))?;
             match client.prune(keep, dry_run).await {
                 Ok(v) => {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -584,7 +634,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Fsck => {
-            let client = client_for(&cli.config)?;
+            let client = client_for(&config_path(&cli.config))?;
             match client.fsck().await {
                 Ok(v) => {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -602,11 +652,15 @@ async fn run() -> anyhow::Result<ExitCode> {
             let entry: &ArtifactEntry = m.select(name.as_deref())?;
 
             let dir = std::env::current_dir()?;
-            // A non-Rust project has no metadata; that is not an error until
-            // something actually needs a field only cargo could supply.
+            // "No Cargo.toml here" is the unremarkable non-Rust case and is
+            // not an error until something needs a field only cargo could
+            // supply. Every other cargo failure — a malformed Cargo.toml, a
+            // resolver error — is a real problem: swallowing it published a
+            // stale binary silently whenever the manifest happened to carry a
+            // version. Same test `Init` uses, so the two cannot drift.
             let pkg = match binstore::cargo::run_metadata(&dir) {
                 Ok(p) => Some(p),
-                Err(_) if file.is_some() || entry.version.is_some() => None,
+                Err(ref e) if cargo_metadata_says_no_project(e) => None,
                 Err(e) => return Err(e.into()),
             };
 
@@ -667,6 +721,10 @@ async fn run() -> anyhow::Result<ExitCode> {
 
         Command::Sync { manifest: manifest_path, dry_run } => {
             let m = load_manifest(&manifest_path)?;
+            // Every sidecar this run writes carries the manifest's endpoint as
+            // its `source`, so check it once here rather than after the first
+            // artifact has already been installed.
+            Sidecar::check_source(&m.endpoint, &m.path)?;
             let client = client_for_manifest(&m, &cli.config)?;
             let host = binstore::cargo::map_arch(std::env::consts::ARCH);
             let mut results = Vec::new();
@@ -750,7 +808,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             let o = binstore::generate::CredOpts {
                 endpoint, read_token, admin_user, admin_password, tls_skip_verify,
             };
-            emit(&path, &binstore::generate::credentials(&o), true)
+            emit(&path, &binstore::generate::credentials(&o)?, true)
         }
 
         Command::Init { out, endpoint, group, name, install, pin } => {
@@ -775,7 +833,7 @@ async fn run() -> anyhow::Result<ExitCode> {
                 endpoint, group, name, install, pin, cargo_detected,
             };
             // Not a secret: this file is meant to be committed.
-            emit(&out, &binstore::generate::project_manifest(&o), false)
+            emit(&out, &binstore::generate::project_manifest(&o)?, false)
         }
     }
 }
@@ -1116,6 +1174,51 @@ mod tests {
         let err = entry_coords("tools", "tlsproxy", "amd64", "5.0.1.2.3").unwrap_err();
         assert_eq!(err.exit_code(), client::exit::LOCAL);
         assert!(err.to_string().contains("pin"), "{err}");
+    }
+
+    /// The plumbing half of the endpoint binding: whatever this function hands
+    /// the resolver has to carry the config file's *own* endpoint, not the
+    /// manifest's. The resolver's matching rule is tested in `manifest`; this
+    /// is the wiring that used to throw the endpoint away.
+    #[test]
+    fn a_client_config_is_bound_to_the_endpoint_it_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(
+            &path,
+            "endpoint='https://mine.internal:8080'\n\
+             read_token='machine-secret'\n\
+             admin_user='admin'\nadmin_password='pw'\n",
+        )
+        .unwrap();
+
+        let bound = endpoint_credentials(&path).expect("a readable config is a source");
+        assert_eq!(bound.endpoint, "https://mine.internal:8080");
+        assert_eq!(bound.credentials.read_token.as_deref(), Some("machine-secret"));
+
+        let no_env = |_: &str| None;
+        let sources = manifest::CredentialSources {
+            env: &no_env,
+            explicit: Some(bound),
+            user_file: None,
+            machine: None,
+        };
+        // A committed manifest naming someone else's host must not be able to
+        // spend this machine's admin password.
+        let err = manifest::resolve_credentials("https://attacker.example.com", &sources)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("machine-secret"), "{err}");
+        assert!(err.contains("https://mine.internal:8080"), "{err}");
+
+        let ok = manifest::resolve_credentials("https://mine.internal:8080", &sources).unwrap();
+        assert_eq!(ok.admin, Some(("admin".into(), "pw".into())));
+    }
+
+    #[test]
+    fn an_absent_config_is_simply_not_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(endpoint_credentials(&dir.path().join("nope")).is_none());
     }
 
     #[test]

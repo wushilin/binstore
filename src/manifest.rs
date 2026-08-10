@@ -49,6 +49,8 @@ pub enum ManifestError {
     Empty(PathBuf),
     #[error("{path}: {count} artifacts declared, so every [[artifact]] needs an explicit `name`")]
     Unnamed { path: PathBuf, count: usize },
+    #[error("{path}: two [[artifact]] entries are both named `{name}`; names are how a command picks one")]
+    DuplicateArtifact { path: PathBuf, name: String },
     #[error("no artifact named `{wanted}` in the manifest (have: {have})")]
     NoSuchArtifact { wanted: String, have: String },
     #[error("the manifest declares {count} artifacts; pass --name to choose one (have: {have})")]
@@ -92,6 +94,18 @@ pub fn parse(text: &str, path: &Path) -> Result<Manifest, ManifestError> {
             path: path.into(),
             count: m.artifacts.len(),
         });
+    }
+    // `select` takes the first match, so a duplicate name silently publishes
+    // whichever entry happens to come first — the wrong group, arch or install
+    // path, with nothing on screen to say so.
+    let mut seen = std::collections::BTreeSet::new();
+    for name in m.artifacts.iter().filter_map(|a| a.name.as_deref()) {
+        if !seen.insert(name) {
+            return Err(ManifestError::DuplicateArtifact {
+                path: path.into(),
+                name: name.to_string(),
+            });
+        }
     }
     Ok(m)
 }
@@ -145,6 +159,39 @@ pub struct Credentials {
     pub tls_skip_verify: bool,
 }
 
+impl Credentials {
+    /// A source that carries neither a read token nor a complete admin pair
+    /// authenticates nothing. It has to count as a miss rather than a hit, or
+    /// a `/etc/binstore/config` holding only `endpoint=` shadows a perfectly
+    /// good per-user credentials file and the request goes out with no
+    /// Authorization header at all — a 401 blamed on the server.
+    pub fn is_empty(&self) -> bool {
+        self.read_token.is_none() && self.admin.is_none()
+    }
+}
+
+/// Credentials together with the endpoint they were configured for.
+///
+/// Credentials are only ever valid for their own endpoint. `binstore.toml` is
+/// committed and repo-controlled, so it names whatever endpoint its author
+/// chose; handing it the machine's credentials because it asked would make
+/// `git clone` — or merging a one-line PR that edits `endpoint =` — enough to
+/// exfiltrate a runner's admin password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointCredentials {
+    pub endpoint: String,
+    pub credentials: Credentials,
+}
+
+impl EndpointCredentials {
+    /// The credentials, if this source is for `want` (already normalized) and
+    /// actually carries something.
+    fn matching(&self, want: &str) -> Option<Credentials> {
+        (normalize_endpoint(&self.endpoint) == want && !self.credentials.is_empty())
+            .then(|| self.credentials.clone())
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct CredentialsFile {
     #[serde(default, rename = "store")]
@@ -180,10 +227,13 @@ fn pair(user: Option<String>, password: Option<String>) -> Option<(String, Strin
     }
 }
 
-/// Only `"1"` or `"true"` (any case) mean yes; anything else, including unset
-/// or garbled, must not silently disable certificate checking.
+/// One definition of a truthy `key=value`/environment flag for the whole
+/// codebase — see `crate::config::flag_is_true`. Two shipped clients read the
+/// same `tls_skip_verify` out of the same file, so a second spelling of "yes"
+/// here would mean the Rust client verifying a certificate the shell client
+/// skips, or the reverse.
 fn env_bool(v: Option<String>) -> bool {
-    matches!(v.as_deref(), Some(s) if s == "1" || s.eq_ignore_ascii_case("true"))
+    crate::config::flag_is_true(v.as_deref())
 }
 
 pub fn credentials_from_env(get: &dyn Fn(&str) -> Option<String>) -> Option<Credentials> {
@@ -216,36 +266,65 @@ pub fn credentials_from_file(f: &CredentialsFile, endpoint: &str) -> Option<Cred
 
 pub struct CredentialSources<'a> {
     pub env: &'a dyn Fn(&str) -> Option<String>,
-    pub explicit: Option<Credentials>,
+    /// The `--config` file, when one was named on the command line.
+    pub explicit: Option<EndpointCredentials>,
     pub user_file: Option<CredentialsFile>,
-    pub machine: Option<Credentials>,
+    /// `/etc/binstore/config`, consulted only when `--config` was not given —
+    /// otherwise it is the `explicit` tier and would be read twice.
+    pub machine: Option<EndpointCredentials>,
 }
 
-/// First hit wins: environment, `--client-config`, the per-user file, then the
+/// First hit wins: environment, `--config`, the per-user file, then the
 /// machine-wide file. Servers keep working with nothing but `/etc/binstore/config`.
+///
+/// Every file tier is matched on the endpoint it declares, not just the
+/// per-user one: a config for endpoint A is a miss for a manifest naming
+/// endpoint B, never a hit. The environment is the one exception, because it
+/// is set by whoever runs the command rather than by the repository.
 pub fn resolve_credentials(
     endpoint: &str,
     s: &CredentialSources<'_>,
 ) -> Result<Credentials, ManifestError> {
-    if let Some(c) = credentials_from_env(s.env) {
+    let want = normalize_endpoint(endpoint);
+    if let Some(c) = credentials_from_env(s.env).filter(|c| !c.is_empty()) {
         return Ok(c);
     }
-    if let Some(c) = s.explicit.clone() {
+    if let Some(c) = s.explicit.as_ref().and_then(|e| e.matching(&want)) {
         return Ok(c);
     }
-    if let Some(f) = &s.user_file {
-        if let Some(c) = credentials_from_file(f, endpoint) {
-            return Ok(c);
+    if let Some(c) = s
+        .user_file
+        .as_ref()
+        .and_then(|f| credentials_from_file(f, &want))
+        .filter(|c| !c.is_empty())
+    {
+        return Ok(c);
+    }
+    if let Some(c) = s.machine.as_ref().and_then(|e| e.matching(&want)) {
+        return Ok(c);
+    }
+
+    // Name the endpoint a file source does carry when it isn't this one:
+    // "no credentials" plus a config file sitting right there is otherwise an
+    // hour of staring at a file that looks correct in isolation.
+    let mut tried = String::from(
+        "BINSTORE_READ_TOKEN/BINSTORE_ADMIN_USER+BINSTORE_ADMIN_PASSWORD, \
+         --config, ~/.config/binstore/credentials.toml, /etc/binstore/config \
+         (a file source counts only when it names this endpoint itself and \
+         carries a read_token or an admin_user/admin_password pair)",
+    );
+    for source in [&s.explicit, &s.machine].into_iter().flatten() {
+        if normalize_endpoint(&source.endpoint) != want {
+            tried.push_str(&format!(
+                "; {} is for {}",
+                source.credentials.source,
+                normalize_endpoint(&source.endpoint)
+            ));
         }
     }
-    if let Some(c) = s.machine.clone() {
-        return Ok(c);
-    }
     Err(ManifestError::NoCredentials {
-        endpoint: normalize_endpoint(endpoint),
-        tried: "BINSTORE_READ_TOKEN/BINSTORE_ADMIN_USER+BINSTORE_ADMIN_PASSWORD, \
-                --client-config, ~/.config/binstore/credentials.toml, /etc/binstore/config"
-            .into(),
+        endpoint: want,
+        tried,
     })
 }
 
@@ -431,6 +510,28 @@ name = "other"
         assert!(matches!(err, ManifestError::Unnamed { .. }), "got {err}");
     }
 
+    /// `select` returns the first match, so two entries sharing a name make
+    /// `publish --name x` publish whichever came first — a different group,
+    /// arch or install path, with nothing on screen to say so.
+    #[test]
+    fn two_artifacts_cannot_share_a_name() {
+        let text = r#"
+endpoint = "https://x"
+[[artifact]]
+group = "tools"
+name = "tlsproxy"
+[[artifact]]
+group = "other"
+name = "tlsproxy"
+"#;
+        let err = parse(text, &p()).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::DuplicateArtifact { .. }),
+            "got {err}"
+        );
+        assert!(err.to_string().contains("tlsproxy"), "{err}");
+    }
+
     #[test]
     fn select_returns_the_only_artifact_without_a_name() {
         let m = parse(ONE, &p()).unwrap();
@@ -585,22 +686,139 @@ read_token = "other-tok"
         );
     }
 
+    /// A credential source bound to `endpoint`, carrying `read_token`.
+    fn at(endpoint: &str, read_token: Option<&str>) -> EndpointCredentials {
+        EndpointCredentials {
+            endpoint: endpoint.into(),
+            credentials: Credentials {
+                read_token: read_token.map(String::from),
+                admin: None,
+                source: format!("{endpoint}'s config file"),
+                tls_skip_verify: false,
+            },
+        }
+    }
+
     #[test]
     fn explicit_config_beats_the_user_file() {
-        let explicit = Credentials {
-            read_token: Some("explicit".into()),
-            admin: None,
-            source: "--client-config".into(),
-            tls_skip_verify: false,
-        };
         let s = CredentialSources {
             env: &no_env,
-            explicit: Some(explicit),
+            explicit: Some(at("https://binstore.internal:8080", Some("explicit"))),
             user_file: Some(creds_file()),
             machine: None,
         };
         let c = resolve_credentials("https://binstore.internal:8080", &s).unwrap();
         assert_eq!(c.read_token.as_deref(), Some("explicit"));
+    }
+
+    /// The manifest is committed and repo-controlled. If a config for endpoint
+    /// A were used just because a manifest named endpoint B, then cloning a
+    /// repo — or merging a one-line PR editing `endpoint =` — would send this
+    /// machine's credentials to a host of the author's choosing.
+    #[test]
+    fn an_explicit_config_for_another_endpoint_is_never_used() {
+        let s = CredentialSources {
+            env: &no_env,
+            explicit: Some(at("https://mine.internal:8080", Some("my-secret"))),
+            user_file: None,
+            machine: None,
+        };
+        let err = resolve_credentials("https://attacker.example.com", &s).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("my-secret"),
+            "the error must not leak the token either: {msg}"
+        );
+        assert!(
+            msg.contains("https://mine.internal:8080"),
+            "say which endpoint the config actually names: {msg}"
+        );
+        assert!(msg.contains("https://attacker.example.com"), "{msg}");
+    }
+
+    /// Same rule for the machine-wide tier, which is where a server's admin
+    /// password normally lives.
+    #[test]
+    fn the_machine_config_is_matched_on_its_endpoint_too() {
+        let s = CredentialSources {
+            env: &no_env,
+            explicit: None,
+            user_file: None,
+            machine: Some(at("https://mine.internal:8080", Some("machine-token"))),
+        };
+        assert!(resolve_credentials("https://elsewhere:9000", &s).is_err());
+        let c = resolve_credentials("https://mine.internal:8080/", &s)
+            .expect("its own endpoint, trailing slash and all, must still match");
+        assert_eq!(c.read_token.as_deref(), Some("machine-token"));
+    }
+
+    /// `ClientConfig::load` requires only `endpoint`, so a config holding just
+    /// that used to be a "hit" that shadowed a working per-user file and sent
+    /// the request with no Authorization header at all.
+    #[test]
+    fn a_config_with_no_token_and_no_admin_pair_is_a_miss_not_a_hit() {
+        let endpoint = "https://binstore.internal:8080";
+        let s = CredentialSources {
+            env: &no_env,
+            explicit: Some(at(endpoint, None)),
+            user_file: Some(creds_file()),
+            machine: None,
+        };
+        let c = resolve_credentials(endpoint, &s).unwrap();
+        assert_eq!(
+            c.read_token.as_deref(),
+            Some("tok"),
+            "an empty explicit tier must fall through to the user file"
+        );
+
+        let alone = CredentialSources {
+            env: &no_env,
+            explicit: Some(at(endpoint, None)),
+            user_file: None,
+            machine: None,
+        };
+        assert!(
+            resolve_credentials(endpoint, &alone).is_err(),
+            "with nothing else configured this must fail loudly, not send an unauthenticated request"
+        );
+    }
+
+    /// Half an admin pair is not a credential (see `pair`), so a source
+    /// carrying only `admin_user` is empty by the same rule.
+    #[test]
+    fn a_credentials_file_entry_with_nothing_usable_falls_through() {
+        let f: CredentialsFile = toml::from_str(
+            r#"
+[[store]]
+endpoint = "https://binstore.internal:8080"
+admin_user = "admin"
+"#,
+        )
+        .unwrap();
+        let s = CredentialSources {
+            env: &no_env,
+            explicit: None,
+            user_file: Some(f),
+            machine: Some(at("https://binstore.internal:8080", Some("machine-token"))),
+        };
+        let c = resolve_credentials("https://binstore.internal:8080", &s).unwrap();
+        assert_eq!(c.read_token.as_deref(), Some("machine-token"));
+    }
+
+    #[test]
+    fn the_user_file_beats_the_machine_config() {
+        let s = CredentialSources {
+            env: &no_env,
+            explicit: None,
+            user_file: Some(creds_file()),
+            machine: Some(at("https://binstore.internal:8080", Some("machine-token"))),
+        };
+        let c = resolve_credentials("https://binstore.internal:8080", &s).unwrap();
+        assert_eq!(
+            c.read_token.as_deref(),
+            Some("tok"),
+            "a developer's own credentials must win over a stale /etc/binstore/config"
+        );
     }
 
     #[test]

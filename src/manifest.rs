@@ -129,6 +129,131 @@ impl Manifest {
     }
 }
 
+/// Resolved credentials for one endpoint, plus which source supplied them so a
+/// surprising result can be explained without guessing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Credentials {
+    pub read_token: Option<String>,
+    pub admin: Option<(String, String)>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct CredentialsFile {
+    #[serde(default, rename = "store")]
+    pub stores: Vec<StoreCredentials>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct StoreCredentials {
+    pub endpoint: String,
+    #[serde(default)]
+    pub read_token: Option<String>,
+    #[serde(default)]
+    pub admin_user: Option<String>,
+    #[serde(default)]
+    pub admin_password: Option<String>,
+}
+
+/// Trailing slashes carry no meaning in an endpoint, and requiring them to
+/// match would be a trap: the manifest and the credentials file are edited by
+/// hand, months apart.
+pub fn normalize_endpoint(e: &str) -> String {
+    e.trim_end_matches('/').to_string()
+}
+
+fn pair(user: Option<String>, password: Option<String>) -> Option<(String, String)> {
+    match (user, password) {
+        (Some(u), Some(p)) => Some((u, p)),
+        // Half a pair is not a credential; treating it as one would produce a
+        // confusing 401 instead of a clear "no credentials" error.
+        _ => None,
+    }
+}
+
+pub fn credentials_from_env(get: &dyn Fn(&str) -> Option<String>) -> Option<Credentials> {
+    let read_token = get("BINSTORE_READ_TOKEN");
+    let admin = pair(get("BINSTORE_ADMIN_USER"), get("BINSTORE_ADMIN_PASSWORD"));
+    if read_token.is_none() && admin.is_none() {
+        return None;
+    }
+    Some(Credentials {
+        read_token,
+        admin,
+        source: "the environment".into(),
+    })
+}
+
+pub fn credentials_from_file(f: &CredentialsFile, endpoint: &str) -> Option<Credentials> {
+    let want = normalize_endpoint(endpoint);
+    let s = f
+        .stores
+        .iter()
+        .find(|s| normalize_endpoint(&s.endpoint) == want)?;
+    Some(Credentials {
+        read_token: s.read_token.clone(),
+        admin: pair(s.admin_user.clone(), s.admin_password.clone()),
+        source: format!("credentials.toml entry for {want}"),
+    })
+}
+
+pub struct CredentialSources<'a> {
+    pub env: &'a dyn Fn(&str) -> Option<String>,
+    pub explicit: Option<Credentials>,
+    pub user_file: Option<CredentialsFile>,
+    pub machine: Option<Credentials>,
+}
+
+/// First hit wins: environment, `--client-config`, the per-user file, then the
+/// machine-wide file. Servers keep working with nothing but `/etc/binstore/config`.
+pub fn resolve_credentials(
+    endpoint: &str,
+    s: &CredentialSources<'_>,
+) -> Result<Credentials, ManifestError> {
+    if let Some(c) = credentials_from_env(s.env) {
+        return Ok(c);
+    }
+    if let Some(c) = s.explicit.clone() {
+        return Ok(c);
+    }
+    if let Some(f) = &s.user_file {
+        if let Some(c) = credentials_from_file(f, endpoint) {
+            return Ok(c);
+        }
+    }
+    if let Some(c) = s.machine.clone() {
+        return Ok(c);
+    }
+    Err(ManifestError::NoCredentials {
+        endpoint: normalize_endpoint(endpoint),
+        tried: "BINSTORE_READ_TOKEN/BINSTORE_ADMIN_USER+BINSTORE_ADMIN_PASSWORD, \
+                --client-config, ~/.config/binstore/credentials.toml, /etc/binstore/config"
+            .into(),
+    })
+}
+
+pub fn user_credentials_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/binstore/credentials.toml"))
+}
+
+/// Warn, do not fail, when the credentials file is readable beyond its owner.
+/// Refusing outright would strand a deploy over a permission bit.
+#[cfg(unix)]
+pub fn warn_if_permissive(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(md) = std::fs::metadata(path) {
+        let mode = md.permissions().mode() & 0o077;
+        if mode != 0 {
+            eprintln!(
+                "binstore: warning: {} is readable by group or other (mode {:o}); chmod 600 it",
+                path.display(),
+                md.permissions().mode() & 0o777
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +343,107 @@ name = "b"
         std::fs::write(root.join(MANIFEST_NAME), ONE).unwrap();
         assert_eq!(discover(&nested).unwrap(), root.join(MANIFEST_NAME));
         assert!(discover(std::path::Path::new("/")).is_none());
+    }
+
+    fn no_env(_: &str) -> Option<String> { None }
+
+    fn creds_file() -> CredentialsFile {
+        toml::from_str(
+            r#"
+[[store]]
+endpoint = "https://binstore.internal:8080"
+read_token = "tok"
+admin_user = "admin"
+admin_password = "pw"
+
+[[store]]
+endpoint = "https://other:9000"
+read_token = "other-tok"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn endpoint_matching_ignores_trailing_slashes() {
+        assert_eq!(normalize_endpoint("https://x:8080/"), "https://x:8080");
+        assert_eq!(normalize_endpoint("https://x:8080///"), "https://x:8080");
+        let f = creds_file();
+        let c = credentials_from_file(&f, "https://binstore.internal:8080/").unwrap();
+        assert_eq!(c.read_token.as_deref(), Some("tok"));
+        assert_eq!(c.admin, Some(("admin".into(), "pw".into())));
+    }
+
+    #[test]
+    fn a_store_without_admin_yields_read_only_credentials() {
+        let c = credentials_from_file(&creds_file(), "https://other:9000").unwrap();
+        assert_eq!(c.read_token.as_deref(), Some("other-tok"));
+        assert!(c.admin.is_none(), "half an admin pair must not become one");
+    }
+
+    #[test]
+    fn an_unknown_endpoint_matches_nothing() {
+        assert!(credentials_from_file(&creds_file(), "https://nope").is_none());
+    }
+
+    #[test]
+    fn env_beats_every_file() {
+        let env = |k: &str| match k {
+            "BINSTORE_READ_TOKEN" => Some("env-tok".to_string()),
+            _ => None,
+        };
+        let s = CredentialSources {
+            env: &env,
+            explicit: None,
+            user_file: Some(creds_file()),
+            machine: None,
+        };
+        let c = resolve_credentials("https://binstore.internal:8080", &s).unwrap();
+        assert_eq!(c.read_token.as_deref(), Some("env-tok"));
+        assert!(c.source.contains("environment"), "source was {}", c.source);
+    }
+
+    #[test]
+    fn env_needs_both_halves_of_an_admin_pair() {
+        let env = |k: &str| match k {
+            "BINSTORE_ADMIN_USER" => Some("admin".to_string()),
+            _ => None,
+        };
+        assert!(
+            credentials_from_env(&env).is_none(),
+            "a user with no password is not a credential"
+        );
+    }
+
+    #[test]
+    fn explicit_config_beats_the_user_file() {
+        let explicit = Credentials {
+            read_token: Some("explicit".into()),
+            admin: None,
+            source: "--client-config".into(),
+        };
+        let s = CredentialSources {
+            env: &no_env,
+            explicit: Some(explicit),
+            user_file: Some(creds_file()),
+            machine: None,
+        };
+        let c = resolve_credentials("https://binstore.internal:8080", &s).unwrap();
+        assert_eq!(c.read_token.as_deref(), Some("explicit"));
+    }
+
+    #[test]
+    fn nothing_anywhere_lists_what_was_tried() {
+        let s = CredentialSources {
+            env: &no_env,
+            explicit: None,
+            user_file: None,
+            machine: None,
+        };
+        let err = resolve_credentials("https://binstore.internal:8080", &s).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("BINSTORE_READ_TOKEN"), "{msg}");
+        assert!(msg.contains("credentials.toml"), "{msg}");
+        assert!(msg.contains("/etc/binstore/config"), "{msg}");
     }
 }

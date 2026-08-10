@@ -211,14 +211,13 @@ fn client_for_manifest(m: &Manifest, config: &std::path::Path) -> anyhow::Result
             _ => None,
         },
         source: config.display().to_string(),
+        tls_skip_verify: c.tls_skip_verify,
     });
 
-    let user_file = manifest::user_credentials_path().and_then(|p| {
-        let text = std::fs::read_to_string(&p).ok()?;
-        #[cfg(unix)]
-        manifest::warn_if_permissive(&p);
-        toml::from_str::<manifest::CredentialsFile>(&text).ok()
-    });
+    let user_file = match manifest::user_credentials_path() {
+        Some(p) => manifest::load_user_credentials(&p)?,
+        None => None,
+    };
 
     let env = |k: &str| std::env::var(k).ok();
     let sources = manifest::CredentialSources {
@@ -234,7 +233,7 @@ fn client_for_manifest(m: &Manifest, config: &std::path::Path) -> anyhow::Result
         &endpoint,
         creds.read_token,
         creds.admin,
-        false,
+        creds.tls_skip_verify,
     )?)
 }
 

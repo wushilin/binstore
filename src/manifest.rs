@@ -140,6 +140,9 @@ pub struct Credentials {
     pub read_token: Option<String>,
     pub admin: Option<(String, String)>,
     pub source: String,
+    /// Endpoint-scoped, like the credentials themselves: an internal endpoint
+    /// with a self-signed cert has no bearing on any other endpoint's TLS.
+    pub tls_skip_verify: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -157,6 +160,8 @@ pub struct StoreCredentials {
     pub admin_user: Option<String>,
     #[serde(default)]
     pub admin_password: Option<String>,
+    #[serde(default)]
+    pub tls_skip_verify: bool,
 }
 
 /// Trailing slashes carry no meaning in an endpoint, and requiring them to
@@ -175,6 +180,12 @@ fn pair(user: Option<String>, password: Option<String>) -> Option<(String, Strin
     }
 }
 
+/// Only `"1"` or `"true"` (any case) mean yes; anything else, including unset
+/// or garbled, must not silently disable certificate checking.
+fn env_bool(v: Option<String>) -> bool {
+    matches!(v.as_deref(), Some(s) if s == "1" || s.eq_ignore_ascii_case("true"))
+}
+
 pub fn credentials_from_env(get: &dyn Fn(&str) -> Option<String>) -> Option<Credentials> {
     let read_token = get("BINSTORE_READ_TOKEN");
     let admin = pair(get("BINSTORE_ADMIN_USER"), get("BINSTORE_ADMIN_PASSWORD"));
@@ -185,6 +196,7 @@ pub fn credentials_from_env(get: &dyn Fn(&str) -> Option<String>) -> Option<Cred
         read_token,
         admin,
         source: "the environment".into(),
+        tls_skip_verify: env_bool(get("BINSTORE_TLS_SKIP_VERIFY")),
     })
 }
 
@@ -198,6 +210,7 @@ pub fn credentials_from_file(f: &CredentialsFile, endpoint: &str) -> Option<Cred
         read_token: s.read_token.clone(),
         admin: pair(s.admin_user.clone(), s.admin_password.clone()),
         source: format!("credentials.toml entry for {want}"),
+        tls_skip_verify: s.tls_skip_verify,
     })
 }
 
@@ -239,6 +252,35 @@ pub fn resolve_credentials(
 pub fn user_credentials_path() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".config/binstore/credentials.toml"))
+}
+
+/// Read and parse the per-user credentials file, if any.
+///
+/// A missing file is the common case — most machines authenticate through
+/// `--client-config` or the environment instead — and is not an error. But a
+/// file that exists and fails to read or parse (most likely a hand-edit gone
+/// wrong) must not collapse into the same "not set up" silence: that reads to
+/// the operator as never having configured credentials at all, when in fact
+/// they did and it is broken.
+pub fn load_user_credentials(path: &Path) -> Result<Option<CredentialsFile>, ManifestError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ManifestError::Io {
+                path: path.into(),
+                source,
+            });
+        }
+    };
+    #[cfg(unix)]
+    warn_if_permissive(path);
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|e| ManifestError::Toml {
+            path: path.into(),
+            reason: e.to_string(),
+        })
 }
 
 /// Warn, do not fail, when the credentials file is readable beyond its owner.
@@ -442,6 +484,7 @@ endpoint = "https://binstore.internal:8080"
 read_token = "tok"
 admin_user = "admin"
 admin_password = "pw"
+tls_skip_verify = true
 
 [[store]]
 endpoint = "https://other:9000"
@@ -466,6 +509,18 @@ read_token = "other-tok"
         let c = credentials_from_file(&creds_file(), "https://other:9000").unwrap();
         assert_eq!(c.read_token.as_deref(), Some("other-tok"));
         assert!(c.admin.is_none(), "half an admin pair must not become one");
+    }
+
+    #[test]
+    fn tls_skip_verify_survives_a_credentials_file_match() {
+        let c = credentials_from_file(&creds_file(), "https://binstore.internal:8080").unwrap();
+        assert!(c.tls_skip_verify, "the store entry set tls_skip_verify = true");
+
+        let other = credentials_from_file(&creds_file(), "https://other:9000").unwrap();
+        assert!(
+            !other.tls_skip_verify,
+            "an entry that omits the field must default to false, not inherit another store's"
+        );
     }
 
     #[test]
@@ -503,11 +558,40 @@ read_token = "other-tok"
     }
 
     #[test]
+    fn tls_skip_verify_env_accepts_only_true_or_1() {
+        let with = |val: &'static str| {
+            let env = move |k: &str| match k {
+                "BINSTORE_READ_TOKEN" => Some("tok".to_string()),
+                "BINSTORE_TLS_SKIP_VERIFY" => Some(val.to_string()),
+                _ => None,
+            };
+            credentials_from_env(&env).unwrap().tls_skip_verify
+        };
+        assert!(with("1"));
+        assert!(with("true"));
+        assert!(with("TRUE"), "the flag must be case-insensitive");
+        assert!(with("True"));
+        assert!(!with("0"));
+        assert!(!with("yes"), "only 1/true are accepted, not other truthy-looking words");
+        assert!(!with(""));
+
+        let no_var = |k: &str| match k {
+            "BINSTORE_READ_TOKEN" => Some("tok".to_string()),
+            _ => None,
+        };
+        assert!(
+            !credentials_from_env(&no_var).unwrap().tls_skip_verify,
+            "unset must not silently disable certificate checking"
+        );
+    }
+
+    #[test]
     fn explicit_config_beats_the_user_file() {
         let explicit = Credentials {
             read_token: Some("explicit".into()),
             admin: None,
             source: "--client-config".into(),
+            tls_skip_verify: false,
         };
         let s = CredentialSources {
             env: &no_env,
@@ -532,6 +616,29 @@ read_token = "other-tok"
         assert!(msg.contains("BINSTORE_READ_TOKEN"), "{msg}");
         assert!(msg.contains("credentials.toml"), "{msg}");
         assert!(msg.contains("/etc/binstore/config"), "{msg}");
+    }
+
+    #[test]
+    fn load_user_credentials_treats_a_missing_file_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        assert!(
+            load_user_credentials(&path).unwrap().is_none(),
+            "no file is the common case, not an error"
+        );
+    }
+
+    #[test]
+    fn load_user_credentials_surfaces_a_malformed_file_instead_of_pretending_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        std::fs::write(&path, "this is not [[ valid toml").unwrap();
+        let err = load_user_credentials(&path).unwrap_err();
+        assert!(matches!(err, ManifestError::Toml { .. }), "got {err}");
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "the error must name the broken file, not just say credentials were never found: {err}"
+        );
     }
 
     use crate::cargo::CargoPackage;

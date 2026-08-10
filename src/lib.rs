@@ -8,7 +8,7 @@ pub mod auth;
 pub mod cargo;
 pub mod client;
 pub mod config;
-pub mod r#gen;
+pub mod generate;
 pub mod keys;
 pub mod manifest;
 pub mod store;

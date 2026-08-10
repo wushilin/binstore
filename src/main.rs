@@ -178,7 +178,10 @@ enum Command {
         secret_key: String,
         #[arg(long, default_value = "us-east-1")]
         region: String,
-        #[arg(long, default_value_t = true)]
+        /// `--path-style false` is required for real AWS S3, which needs
+        /// virtual-hosted addressing; a presence-only flag (clap's default
+        /// for `bool`) can only ever turn this on, never off.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         path_style: bool,
         #[arg(long)]
         tls_skip_verify: bool,
@@ -321,6 +324,19 @@ fn client_for_manifest(m: &Manifest, config: &std::path::Path) -> anyhow::Result
     )?)
 }
 
+/// True when a `cargo metadata` failure means "no Cargo.toml here" rather
+/// than a real problem. Matches cargo's own wording (`could not find
+/// \`Cargo.toml\` in ... or any parent directory`) instead of treating every
+/// failure the same way — a malformed `Cargo.toml` or a resolver error is
+/// worth surfacing to the operator, not silently folding into "not a Rust
+/// project".
+fn cargo_metadata_says_no_project(e: &binstore::cargo::CargoError) -> bool {
+    matches!(
+        e,
+        binstore::cargo::CargoError::Failed(msg) if msg.contains("could not find `Cargo.toml`")
+    )
+}
+
 /// Compile, unless the caller supplied a path or asked not to.
 fn cargo_build(
     profile: &str,
@@ -350,7 +366,7 @@ fn emit(out: &std::path::Path, body: &str, secret: bool) -> anyhow::Result<ExitC
         print!("{body}");
         return Ok(ExitCode::SUCCESS);
     }
-    binstore::r#gen::write_new(out, body, secret)?;
+    binstore::generate::write_new(out, body, secret)?;
     println!("wrote {}", out.display());
     if secret {
         println!("mode 0600 — this file contains secrets");
@@ -704,22 +720,23 @@ async fn run() -> anyhow::Result<ExitCode> {
             path_style, tls_skip_verify, listen, admin_user, admin_password,
             keep_per_version, sweep_grace_secs,
         } => {
-            let o = binstore::r#gen::ServerOpts {
+            let o = binstore::generate::ServerOpts {
                 endpoint, bucket, prefix, access_key, secret_key, region,
                 path_style, tls_skip_verify, listen, admin_user, admin_password,
                 keep_per_version, sweep_grace_secs,
             };
-            let text = binstore::r#gen::server_config(&o)?;
+            let text = binstore::generate::server_config(&o)?;
             emit(&out, &text, true)
         }
 
         Command::GenClientConfig {
             out, endpoint, read_token, tls_skip_verify, admin_user, admin_password,
         } => {
-            let o = binstore::r#gen::ClientOpts {
+            let o = binstore::generate::ClientOpts {
                 endpoint, read_token, tls_skip_verify, admin_user, admin_password,
             };
-            emit(&out, &binstore::r#gen::client_config(&o), true)
+            let text = binstore::generate::client_config(&o)?;
+            emit(&out, &text, true)
         }
 
         Command::GenCredentials {
@@ -730,24 +747,35 @@ async fn run() -> anyhow::Result<ExitCode> {
                 None => manifest::user_credentials_path()
                     .ok_or_else(|| anyhow::anyhow!("HOME is not set; pass --out"))?,
             };
-            let o = binstore::r#gen::CredOpts {
+            let o = binstore::generate::CredOpts {
                 endpoint, read_token, admin_user, admin_password, tls_skip_verify,
             };
-            emit(&path, &binstore::r#gen::credentials(&o), true)
+            emit(&path, &binstore::generate::credentials(&o), true)
         }
 
         Command::Init { out, endpoint, group, name, install, pin } => {
             let cwd = std::env::current_dir()?;
-            let pkg = binstore::cargo::run_metadata(&cwd).ok();
+            let pkg = match binstore::cargo::run_metadata(&cwd) {
+                Ok(p) => Some(p),
+                // "No Cargo.toml here" is the common, unremarkable case for a
+                // non-Rust project: `init` still works, just without a name
+                // to prefill. Any other cargo failure (a broken Cargo.toml,
+                // a resolver error) is a real problem the operator should
+                // see now, not something to silently paper over by treating
+                // it the same as "not a Rust project".
+                Err(ref e) if cargo_metadata_says_no_project(e) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let cargo_detected = pkg.is_some();
             let name = name.or_else(|| pkg.as_ref().map(|p| p.name.clone()));
             let install = install.or_else(|| {
                 name.as_ref().map(|n| format!("/usr/local/bin/{n}"))
             });
-            let o = binstore::r#gen::ManifestOpts {
-                endpoint, group, name, install, pin,
+            let o = binstore::generate::ManifestOpts {
+                endpoint, group, name, install, pin, cargo_detected,
             };
             // Not a secret: this file is meant to be committed.
-            emit(&out, &binstore::r#gen::project_manifest(&o), false)
+            emit(&out, &binstore::generate::project_manifest(&o), false)
         }
     }
 }
@@ -1088,5 +1116,29 @@ mod tests {
         let err = entry_coords("tools", "tlsproxy", "amd64", "5.0.1.2.3").unwrap_err();
         assert_eq!(err.exit_code(), client::exit::LOCAL);
         assert!(err.to_string().contains("pin"), "{err}");
+    }
+
+    #[test]
+    fn cargo_metadata_says_no_project_matches_cargos_own_missing_manifest_wording() {
+        let e = binstore::cargo::CargoError::Failed(
+            "could not find `Cargo.toml` in `/tmp/x` or any parent directory".into(),
+        );
+        assert!(cargo_metadata_says_no_project(&e));
+    }
+
+    /// A `Failed` cargo error that is NOT the "no Cargo.toml" message is a
+    /// real problem (a broken manifest, a resolver failure) and must not be
+    /// folded into "not a Rust project" — `Init` needs to surface it instead
+    /// of silently proceeding without a name.
+    #[test]
+    fn cargo_metadata_says_no_project_rejects_other_cargo_failures() {
+        let e = binstore::cargo::CargoError::Failed("error: failed to parse manifest".into());
+        assert!(!cargo_metadata_says_no_project(&e));
+    }
+
+    #[test]
+    fn cargo_metadata_says_no_project_rejects_non_failed_variants() {
+        let e = binstore::cargo::CargoError::Spawn("cargo not on PATH".into());
+        assert!(!cargo_metadata_says_no_project(&e));
     }
 }

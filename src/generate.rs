@@ -18,6 +18,13 @@ pub enum GenError {
     },
     #[error("hashing the admin password: {0}")]
     Hash(String),
+    /// `key=value` is line-oriented and has no escape for these bytes: a
+    /// newline silently splits the value across two "lines" (parse_kv reads
+    /// the fragment before it as the whole value, truncating a secret with
+    /// no error), and a stray CR or NUL is just as unrepresentable. Refusing
+    /// is the only option — there is nothing to encode it as.
+    #[error("{field} cannot go in a key=value file: it contains a newline, carriage return, or NUL byte")]
+    Unrepresentable { field: &'static str },
 }
 
 /// 32 bytes from the OS RNG, hex-encoded — the same source sessions use. A
@@ -64,12 +71,25 @@ pub struct ManifestOpts {
     pub name: Option<String>,
     pub install: Option<String>,
     pub pin: Option<String>,
+    /// Whether `cargo metadata` found a project at the current directory.
+    /// Controls only the placeholder comment written when `name` is absent —
+    /// "name and version come from Cargo.toml" is a real instruction when
+    /// there is a Cargo.toml to supply them and a false claim when there
+    /// isn't.
+    pub cargo_detected: bool,
 }
 
+/// Render a TOML value using the real serializer instead of hand-rolled
+/// escaping. A hand-rolled escaper that only handles `\` and `"` mishandles
+/// two real cases that reach these fields (`secret_key`, `admin_password`,
+/// tokens, endpoints, paths): a literal newline produces an unrelated,
+/// confusing parse error ("key with no value, expected =") instead of
+/// round-tripping, and a raw control byte is rejected by the TOML parser
+/// outright. `toml::Value::String` already knows how to represent any
+/// string, falling back to a literal `'''...'''` string when a basic string
+/// can't hold the content.
 fn q(s: &str) -> String {
-    // TOML basic strings: only the backslash and the quote need escaping, and
-    // config values are paths, URLs and tokens — no control characters.
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    toml::Value::String(s.to_string()).to_string()
 }
 
 /// Renders a server config, minting a fresh `read_token` and argon2-hashing
@@ -109,7 +129,28 @@ pub fn server_config(o: &ServerOpts) -> Result<String, GenError> {
     ))
 }
 
-pub fn client_config(o: &ClientOpts) -> String {
+/// `key=value` is parsed line-by-line, both by `config::parse_kv` and by the
+/// real POSIX shell that `assets/client.sh` uses to `. "$CONFIG"` this file
+/// directly. Neither parser can represent a newline, CR, or NUL inside a
+/// value, so refuse them here rather than write a file that loads back
+/// truncated with no error.
+fn kv_safe(field: &'static str, value: &str) -> Result<(), GenError> {
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(GenError::Unrepresentable { field });
+    }
+    Ok(())
+}
+
+pub fn client_config(o: &ClientOpts) -> Result<String, GenError> {
+    kv_safe("endpoint", &o.endpoint)?;
+    kv_safe("read_token", &o.read_token)?;
+    if let Some(u) = &o.admin_user {
+        kv_safe("admin_user", u)?;
+    }
+    if let Some(p) = &o.admin_password {
+        kv_safe("admin_password", p)?;
+    }
+
     let mut s = String::from(
         "# binstore client config. Contains secrets: keep this mode 0600.\n\
          # key=value so a shell script can source it.\n",
@@ -127,7 +168,7 @@ pub fn client_config(o: &ClientOpts) -> String {
         // visible without producing a config that half-works.
         _ => s.push_str("# admin_user=\n# admin_password=\n"),
     }
-    s
+    Ok(s)
 }
 
 pub fn credentials(o: &CredOpts) -> String {
@@ -156,9 +197,15 @@ pub fn project_manifest(o: &ManifestOpts) -> String {
     );
     s.push_str(&format!("endpoint = {}\n\n[[artifact]]\n", q(&o.endpoint)));
     s.push_str(&format!("group = {}\n", q(&o.group)));
-    match &o.name {
-        Some(n) => s.push_str(&format!("name = {}\n", q(n))),
-        None => s.push_str("# name and version come from Cargo.toml\n"),
+    match (&o.name, o.cargo_detected) {
+        (Some(n), _) => s.push_str(&format!("name = {}\n", q(n))),
+        // Only true when `cargo metadata` actually found a project here —
+        // otherwise nothing is going to supply a name, and the comment would
+        // be a false claim rather than useful guidance.
+        (None, true) => s.push_str("# name and version come from Cargo.toml\n"),
+        (None, false) => {
+            s.push_str("# no Rust package found in this directory; set name (and version) by hand, or pass --name\n")
+        }
     }
     if let Some(p) = &o.pin {
         s.push_str(&format!("pin = {}\n", q(p)));
@@ -256,7 +303,7 @@ mod tests {
             admin_user: Some("admin".into()),
             admin_password: Some("pw".into()),
         };
-        let text = client_config(&o);
+        let text = client_config(&o).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config");
         std::fs::write(&p, &text).unwrap();
@@ -291,6 +338,7 @@ mod tests {
             name: Some("tlsproxy".into()),
             install: Some("/usr/local/bin/tlsproxy".into()),
             pin: Some("5.0".into()),
+            cargo_detected: false,
         };
         let text = project_manifest(&o);
         let m = crate::manifest::parse(&text, std::path::Path::new("/p/binstore.toml")).unwrap();
@@ -367,5 +415,154 @@ mod tests {
         };
         let result: Result<String, GenError> = server_config(&o);
         assert!(result.is_ok());
+    }
+
+    /// A value containing a quote, a backslash, a tab and a newline — every
+    /// character the old hand-rolled `q()` either mishandled (a raw control
+    /// byte is rejected by the TOML parser outright) or didn't attempt to
+    /// handle at all (a literal newline produced an unrelated, confusing
+    /// "key with no value, expected =" parse error). None of the other tests
+    /// in this file put any of these into a value, so a regression that
+    /// deleted the escaping would still pass all of them.
+    const TRICKY: &str = "has \"quotes\", a \\backslash\\, a\ttab, and\na newline";
+
+    #[test]
+    fn server_config_round_trips_a_tricky_secret_through_the_real_toml_loader() {
+        let o = ServerOpts {
+            endpoint: "https://x".into(),
+            bucket: "b".into(),
+            prefix: "".into(),
+            access_key: TRICKY.into(),
+            secret_key: TRICKY.into(),
+            region: "us-east-1".into(),
+            path_style: true,
+            tls_skip_verify: false,
+            listen: "0.0.0.0:8080".into(),
+            admin_user: "admin".into(),
+            admin_password: "hunter2".into(),
+            keep_per_version: 20,
+            sweep_grace_secs: 3600,
+        };
+        let text = server_config(&o).unwrap();
+        let parsed: crate::config::ServerConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.store.access_key, TRICKY, "{text}");
+        assert_eq!(parsed.store.secret_key, TRICKY, "{text}");
+    }
+
+    #[test]
+    fn credentials_round_trips_a_tricky_token_through_the_real_toml_loader() {
+        let o = CredOpts {
+            endpoint: "https://x".into(),
+            read_token: Some(TRICKY.into()),
+            admin_user: None,
+            admin_password: None,
+            tls_skip_verify: false,
+        };
+        let text = credentials(&o);
+        let f: crate::manifest::CredentialsFile = toml::from_str(&text).unwrap();
+        let c = crate::manifest::credentials_from_file(&f, "https://x").unwrap();
+        assert_eq!(c.read_token.as_deref(), Some(TRICKY), "{text}");
+    }
+
+    #[test]
+    fn project_manifest_round_trips_a_tricky_name_through_the_real_toml_loader() {
+        let o = ManifestOpts {
+            endpoint: "https://x".into(),
+            group: "tools".into(),
+            name: Some(TRICKY.into()),
+            install: None,
+            pin: None,
+            cargo_detected: false,
+        };
+        let text = project_manifest(&o);
+        let m = crate::manifest::parse(&text, std::path::Path::new("/p/binstore.toml")).unwrap();
+        assert_eq!(m.artifacts[0].name.as_deref(), Some(TRICKY), "{text}");
+    }
+
+    #[test]
+    fn client_config_refuses_a_newline_and_names_the_field() {
+        let o = ClientOpts {
+            endpoint: "https://x".into(),
+            read_token: "tok".into(),
+            tls_skip_verify: false,
+            admin_user: None,
+            admin_password: Some("line1\nline2".into()),
+        };
+        let err = client_config(&o).unwrap_err();
+        assert!(err.to_string().contains("admin_password"), "{err}");
+    }
+
+    #[test]
+    fn client_config_refuses_carriage_return_and_nul_too() {
+        let cr = ClientOpts {
+            endpoint: "https://x".into(),
+            read_token: "a\rb".into(),
+            tls_skip_verify: false,
+            admin_user: None,
+            admin_password: None,
+        };
+        let err = client_config(&cr).unwrap_err();
+        assert!(err.to_string().contains("read_token"), "{err}");
+
+        let nul = ClientOpts {
+            endpoint: "https://x".into(),
+            read_token: "a\0b".into(),
+            tls_skip_verify: false,
+            admin_user: None,
+            admin_password: None,
+        };
+        assert!(client_config(&nul).is_err());
+    }
+
+    #[test]
+    fn client_config_accepts_and_round_trips_quotes_backslashes_and_a_mid_value_tab() {
+        // Newline/CR/NUL are refused above; everything key=value CAN
+        // represent must still round-trip through binstore's own loader
+        // (`config::parse_kv`) unchanged — confirming the file "stays
+        // sourceable" in the sense that matters here: loadable, not silently
+        // truncated. Note this checks binstore's own parser only.
+        // `assets/client.sh` sources this file with a real POSIX shell,
+        // which additionally treats a stray '"', '$', backtick etc. as shell
+        // syntax; that broader shell-metacharacter risk is real (confirmed
+        // separately with `sh -c '. file'`) but is not what this task's
+        // newline/CR/NUL fix closes, and is out of this task's scope.
+        let tricky = "has \"quotes\" and a\\backslash and a mid\tvalue tab";
+        let o = ClientOpts {
+            endpoint: "https://x".into(),
+            read_token: "tok".into(),
+            tls_skip_verify: false,
+            admin_user: Some("admin".into()),
+            admin_password: Some(tricky.into()),
+        };
+        let text = client_config(&o).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config");
+        std::fs::write(&p, &text).unwrap();
+        let parsed = crate::config::ClientConfig::load(&p).unwrap();
+        assert_eq!(parsed.admin_password.as_deref(), Some(tricky), "{text}");
+    }
+
+    #[test]
+    fn project_manifest_comment_reflects_whether_cargo_was_actually_detected() {
+        let with_cargo = ManifestOpts {
+            endpoint: "https://x".into(),
+            group: "tools".into(),
+            name: None,
+            install: None,
+            pin: None,
+            cargo_detected: true,
+        };
+        let text = project_manifest(&with_cargo);
+        assert!(text.contains("Cargo.toml"), "{text}");
+
+        let without_cargo = ManifestOpts {
+            cargo_detected: false,
+            ..with_cargo
+        };
+        let text = project_manifest(&without_cargo);
+        assert!(
+            !text.contains("Cargo.toml"),
+            "no Cargo.toml was found; the comment must not claim one supplies the name: {text}"
+        );
     }
 }

@@ -23,11 +23,17 @@ struct Server {
 }
 
 async fn server() -> Server {
+    server_with_retention(RetentionConfig::default()).await
+}
+
+/// Like `server()`, but lets a test pick retention numbers small enough to
+/// actually trigger — `RetentionConfig::default()` keeps 20 builds per
+/// version, so a test pushing a handful of builds against it would exercise
+/// nothing.
+async fn server_with_retention(retention: RetentionConfig) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let os: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
-    let store = Store::open(os, "localtest", RetentionConfig::default())
-        .await
-        .unwrap();
+    let store = Store::open(os, "localtest", retention).await.unwrap();
 
     let auth = AuthConfig {
         read_token: READ_TOKEN.into(),
@@ -912,5 +918,67 @@ async fn index_serving_cell_names_the_arch_when_more_than_one_exists() {
     assert!(
         html.contains("arm64") && html.contains("5.0.2.1"),
         "arm64's own serving build must be identifiable, got:\n{html}"
+    );
+}
+
+#[tokio::test]
+async fn the_prune_preview_destroys_nothing() {
+    // `Store::push` calls `prune_version` with `dry_run = false` after every
+    // push, so simply pushing more than `keep_per_version` builds of one
+    // version never leaves anything extra for `prune_all` to find — the store
+    // already deleted the excess in real time as each push landed. The only
+    // way a build ends up genuinely "doomed but not yet gone" is to be
+    // protected (exempt from that push-time prune) while later builds
+    // accumulate past it, then unprotected afterwards with no further push to
+    // trigger cleanup — exactly the situation a manual prune run exists for.
+    let s = server_with_retention(RetentionConfig {
+        keep_per_version: 2,
+        sweep_grace_secs: 3600,
+    })
+    .await;
+
+    let first = s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "1").await;
+    let seq1 = first["build"]["seq"].as_u64().unwrap();
+    let set_protected = |value: bool| {
+        s.admin(
+            reqwest::Method::POST,
+            &format!("/api/v1/artifacts/tools/tlsproxy/amd64/5.0.1/{seq1}/protect"),
+        )
+        .json(&serde_json::json!({"value": value}))
+        .send()
+    };
+    assert!(set_protected(true).await.unwrap().status().is_success());
+
+    // Non-protected builds now accumulate past keep=2; the push-time prune
+    // already deleted build 2 (the oldest excess) for real, leaving the
+    // protected build 1, plus 3 and 4.
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "2").await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "3").await;
+    s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "4").await;
+
+    // Build 1 loses its exemption with no push to re-trigger cleanup, so it is
+    // now outside the keep-2 window but still sitting in the store.
+    assert!(set_protected(false).await.unwrap().status().is_success());
+
+    let html = s.ui_get("/prune").await;
+    assert!(html.contains("5.0.1.1"), "the preview must name what would go:\n{html}");
+
+    // A GET must not have deleted anything: builds 1, 3 and 4 are all still listed.
+    let after: Vec<serde_json::Value> = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/amd64/builds?pin=5.0.1",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 3, "a preview is a GET and must delete nothing");
+
+    assert!(
+        html.contains(r#"action="/ui/prune""#),
+        "the preview must offer the confirm that actually prunes"
     );
 }

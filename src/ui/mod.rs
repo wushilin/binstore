@@ -62,7 +62,7 @@ pub(crate) fn page(title: &str, user: &str, body: &str) -> Html<String> {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{t} — binstore</title><style>{style}</style></head><body>
 <header><a class="mark" href="/">binstore</a><span class="sep">▸</span>
-<span class="dim">{t}</span><span class="spacer"></span>
+<span class="dim">{t}</span><span class="spacer"></span><a href="/prune">prune</a>
 <span class="who">{u}</span>
 <form class="inline" method="post" action="/ui/logout"><button>sign out</button></form>
 </header><main>{body}</main><script>{js}</script></body></html>"#,
@@ -172,6 +172,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/logout", post(do_logout))
         .route("/a/{group}/{name}", get(pages::artifact_page))
         .route("/a/{group}/{name}/{arch}/{version}", get(pages::builds_page))
+        .route("/prune", get(pages::prune_page))
         .route("/ui/yank", post(actions::ui_yank))
         .route("/ui/protect", post(actions::ui_protect))
         .route("/ui/delete", post(actions::ui_delete))

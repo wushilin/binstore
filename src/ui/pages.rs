@@ -6,6 +6,88 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use std::collections::BTreeMap;
 
+/// Preview retention before applying it.
+///
+/// The confirm posts to `/ui/prune`, which previously had a route but nothing
+/// linking to it — and destroyed without showing what it would take.
+pub(super) async fn prune_page(session: UiSession, State(st): State<AppState>) -> Response {
+    let keep = st.store.retention.keep_per_version;
+    let grace = st.store.retention.sweep_grace_secs;
+
+    let doomed = match st.store.prune_all(keep, true).await {
+        Ok(b) => b,
+        Err(e) => return error_page(&session.user, &e.to_string()),
+    };
+    let sweep = match st.store.sweep(grace, true).await {
+        Ok(r) => r,
+        Err(e) => return error_page(&session.user, &e.to_string()),
+    };
+
+    let freed: u64 = doomed.iter().map(|b| b.size).sum();
+    let now = crate::now_ms();
+
+    let rows: String = doomed
+        .iter()
+        .map(|b| {
+            format!(
+                r#"<tr class="is-dead"><td class="rail"><span class="dot"></span></td>
+<td class="mono id">{id}</td><td>{when}<span class="dim"> · {age}</span></td>
+<td class="mono">{size}</td></tr>"#,
+                id = esc(&b.full_id()),
+                when = crate::fmt_time(b.build_time_ms),
+                age = crate::fmt_age(b.build_time_ms, now),
+                size = fmt_size(b.size),
+            )
+        })
+        .collect();
+
+    let table = if doomed.is_empty() {
+        format!(
+            r#"<div class="empty">Nothing to prune. Every version is within its
+last {keep} builds.</div>"#
+        )
+    } else {
+        format!(
+            r#"<table><thead><tr><th class="rail"></th><th>Build</th><th>Built</th>
+<th>Size</th></tr></thead><tbody>{rows}</tbody></table>"#
+        )
+    };
+
+    let confirm = if doomed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<form method="post" action="/ui/prune" class="actions"
+onsubmit="return confirm('Delete {n} builds permanently? Yanking is what rolls clients back; this does not.')">
+<input type="hidden" name="csrf" value="{csrf}">
+<button class="danger" type="submit">Prune {n} builds</button>
+<span class="dim" style="font-size:.78rem">Frees {freed}. Protected builds are exempt.</span>
+</form>"#,
+            n = doomed.len(),
+            csrf = esc(&session.csrf),
+            freed = fmt_size(freed),
+        )
+    };
+
+    let body = format!(
+        r#"<h1>Prune <span class="dim">keep {keep} per version</span></h1>
+<div class="panel"><div class="eyebrow">Would delete<span class="spacer"></span>
+<span>{n} builds · {freed}</span></div>{table}{confirm}</div>
+<div class="panel"><div class="eyebrow">Would sweep</div>
+<div class="row"><span class="dim">{orphans} unreferenced objects, none younger than
+{grace}s — an upload writes its blob before committing its row.</span></div></div>"#,
+        keep = keep,
+        n = doomed.len(),
+        freed = fmt_size(freed),
+        table = table,
+        confirm = confirm,
+        orphans = sweep.deleted.len(),
+        grace = grace,
+    );
+
+    page("Prune", &session.user, &body).into_response()
+}
+
 #[derive(serde::Deserialize, Default)]
 pub(super) struct IndexQuery {
     #[serde(default)]

@@ -180,5 +180,7 @@ pub(super) async fn ui_prune(
     if let Err(e) = st.store.sweep(st.store.retention.sweep_grace_secs, false).await {
         return error_page(&session.user, &e.to_string());
     }
-    Redirect::to("/").into_response()
+    // Land back on the preview so the operator sees the result of what they
+    // just did, rather than the unrelated artifact index.
+    Redirect::to("/prune").into_response()
 }

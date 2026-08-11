@@ -735,6 +735,11 @@ async fn run() -> anyhow::Result<ExitCode> {
                 "publishing {}/{} {} {} from {}",
                 r.group, r.name, r.version, r.arch, path.display()
             );
+            // Resolved before the dry-run return, not after: the whole point
+            // of a dry run is to fail wherever the real publish would, and
+            // credentials are the tier most likely to be wrong on a machine
+            // the operator has not published from before.
+            let client = client_for_manifest(&m, &cli.config)?;
             if dry_run {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -745,7 +750,6 @@ async fn run() -> anyhow::Result<ExitCode> {
                 arch: Ident::new(&r.arch)?,
             };
             let v: Version = r.version.parse()?;
-            let client = client_for_manifest(&m, &cli.config)?;
             let out = match client.push_file(&c, &v, &path).await {
                 Ok(o) => o,
                 Err(e) => return Ok(report(e)),

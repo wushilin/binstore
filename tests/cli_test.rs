@@ -213,7 +213,16 @@ version = "5.0.1"
     );
     write(&dir.path().join("payload"), "some bytes");
 
-    let out = binstore(dir.path(), &["publish", "--dry-run", "payload"]);
+    let out = binstore(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "--dry-run",
+            "payload",
+        ],
+    );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let said = stdout(&out);
     for part in ["tools/tlsproxy", "5.0.1", "amd64", "payload"] {
@@ -637,4 +646,30 @@ async fn an_unreadable_config_is_reported_not_treated_as_absent() {
         "a file that exists but cannot be read is not an absent one: {err}"
     );
     assert!(s.builds().await.is_empty());
+}
+
+/// `--dry-run` exists to tell you whether the real thing would work. Returning
+/// before credentials are resolved made it exit 0 on a machine where `publish`
+/// then failed at 50 — the check that mattered was the one it skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dry_run_fails_where_the_real_publish_would_fail_on_credentials() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("payload"), "some bytes");
+
+    // No --config, no BINSTORE_* env: nothing can supply credentials.
+    let out = binstore(dir.path(), &["publish", "--dry-run", "payload"]);
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("no credentials for"),
+        "a dry run that cannot reach its endpoint is not a successful dry run: {}",
+        stderr(&out)
+    );
 }

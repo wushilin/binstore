@@ -62,8 +62,18 @@ impl ArtifactEntry {
 impl Manifest {
     /// The directory holding this manifest: the base for `path` and the
     /// working directory for `build_cmd`.
+    ///
+    /// `Path::parent()` on a bare relative filename like `binstore.toml`
+    /// returns `Some("")`, not `None` — the empty path, which is not `.` to
+    /// `Command::current_dir` or `Path::join`. A `--manifest release.toml`
+    /// run from the project root would otherwise resolve `path` against ""
+    /// and hand `build_cmd` an empty `current_dir`, which fails with a bare
+    /// ENOENT that names neither the manifest nor the command.
     pub fn dir(&self) -> &Path {
-        self.path.parent().unwrap_or_else(|| Path::new("."))
+        match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
     }
 }
 
@@ -527,7 +537,7 @@ install = "/usr/local/bin/tlsproxy"
         assert_eq!(a.group, "tools");
         assert_eq!(a.name.as_deref(), Some("tlsproxy"));
         assert_eq!(a.suffix, "", "suffix defaults to empty, never a version");
-        assert!(a.version.is_none(), "version is absent so Cargo.toml supplies it");
+        assert!(a.version.is_none(), "version is absent from this manifest and nothing infers it");
     }
 
     #[test]
@@ -1038,6 +1048,16 @@ build_cmd = "cargo build --release && strip target/release/tlsproxy"
             m.artifacts[0].resolved_path(m.dir()),
             Some(PathBuf::from("/repo/target/release/t"))
         );
+    }
+
+    /// `Path::new("binstore.toml").parent()` is `Some("")`, not `None` — the
+    /// bug Critical 1 was about. A bare relative `--manifest` must still
+    /// resolve `path`/`build_cmd` against the current directory, not against
+    /// the empty path.
+    #[test]
+    fn a_bare_relative_manifest_name_resolves_dir_to_the_current_directory() {
+        let m = parse(ONE, Path::new("binstore.toml")).unwrap();
+        assert_eq!(m.dir(), Path::new("."));
     }
 
     #[test]

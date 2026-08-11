@@ -339,6 +339,16 @@ instead, since `/etc/binstore/config` there would usually not exist. Passing
 `--config /etc/binstore/config` explicitly just moves that file to the second
 position; it is never read twice.
 
+**Behaviour change:** a `--config` file or `/etc/binstore/config` that exists
+but cannot be read (wrong permissions), or that fails to parse, now aborts
+`publish`/`sync` with an explicit error instead of being treated as an absent
+tier. Previously a broken machine-wide file fell through silently to the
+per-user file or the environment, so a fleet could be running for months on
+credentials nobody intended before anyone noticed `/etc/binstore/config` was
+never actually being read. Only a genuinely missing file still falls through;
+fix the permissions or the file's content to restore that machine to its
+intended tier.
+
 A file only counts when it names the manifest's endpoint itself, and when it
 carries a `read_token` or a complete `admin_user` + `admin_password` pair:
 

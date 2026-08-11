@@ -706,6 +706,144 @@ async fn dry_run_does_not_run_build_cmd() {
     assert!(s.builds().await.is_empty());
 }
 
+/// With cargo gone, not executing arbitrary code is `--no-build`'s only
+/// remaining job. It must skip `build_cmd` entirely and upload whatever bytes
+/// are already sitting at `path`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_build_skips_build_cmd_and_uploads_what_is_already_at_path() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\npath = \"out\"\nbuild_cmd = \"touch SENTINEL\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("out"), "already built bytes");
+
+    let out = binstore(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "--no-build",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        !dir.path().join("SENTINEL").exists(),
+        "--no-build must not execute build_cmd"
+    );
+
+    let builds = s.builds().await;
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    assert_eq!(
+        builds[0]["size"],
+        "already built bytes".len(),
+        "the pre-existing bytes at path must be what gets uploaded"
+    );
+}
+
+/// §3.1: with neither a positional `file` nor a declared `path`, `publish` has
+/// nothing to upload and must refuse, naming the artifact and how to fix it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_with_neither_file_nor_path_refuses() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
+            s.base
+        ),
+    );
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &client_config(dir.path(), &s.base), "publish"],
+    );
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("tlsproxy"), "must name the artifact: {err}");
+    assert!(err.contains("path"), "must say to add `path`: {err}");
+    assert!(
+        err.contains("argument"),
+        "must say a positional binary is the other option: {err}"
+    );
+    assert!(s.builds().await.is_empty());
+}
+
+/// A positional `file` argument wins over `path` and, being an explicit
+/// binary, must suppress `build_cmd` too — "an explicit binary means don't run
+/// arbitrary code".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_positional_file_suppresses_build_cmd_and_wins_over_path() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\npath = \"out\"\nbuild_cmd = \"touch SENTINEL\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("out"), "the manifest's own path, not this");
+    write(&dir.path().join("override"), "the explicit binary");
+
+    let out = binstore(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "override",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        !dir.path().join("SENTINEL").exists(),
+        "an explicit positional binary must not trigger build_cmd"
+    );
+
+    let builds = s.builds().await;
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    assert_eq!(
+        builds[0]["size"],
+        "the explicit binary".len(),
+        "the positional file's bytes must be what gets uploaded, not path's"
+    );
+}
+
+/// §3.3's existence check runs before credentials are resolved. The sibling
+/// `a_build_that_produces_nothing_at_path_is_an_error` supplies working
+/// credentials, so it would still pass if the check moved below
+/// `client_for_manifest`; this variant supplies none at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_missing_path_check_runs_before_credentials_are_resolved() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\npath = \"build/tlsproxy\"\nbuild_cmd = \"true\"\n",
+            s.base
+        ),
+    );
+
+    // No --config, no BINSTORE_* env: nothing can supply credentials.
+    let out = binstore(dir.path(), &["publish"]);
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("build/tlsproxy"), "must name the missing path: {err}");
+    assert!(
+        !err.contains("no credentials for"),
+        "the existence check must run first, not fall through to credential resolution: {err}"
+    );
+    assert!(s.builds().await.is_empty());
+}
+
 /// `build_cmd` is an arbitrary command in a committed file. `sync` is what runs
 /// on servers, pulling binaries, and it must never execute it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

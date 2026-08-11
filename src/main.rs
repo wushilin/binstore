@@ -225,7 +225,8 @@ enum Command {
         #[arg(long)]
         tls_skip_verify: bool,
     },
-    /// Write a project manifest, prefilled from Cargo.toml when there is one.
+    /// Write a project manifest; `name` is prefilled from the current
+    /// directory's name unless --name overrides it.
     Init {
         #[arg(long, default_value = "binstore.toml")]
         out: PathBuf,
@@ -317,7 +318,10 @@ fn endpoint_credentials(
             return Ok(None);
         }
         Err(binstore::config::ConfigError::Io { path: p, source }) => {
-            anyhow::bail!("{} exists but could not be read: {source}", p.display())
+            // Not "exists but could not be read": an EACCES on the *parent*
+            // directory produces the same `io::Error` with no guarantee the
+            // file is even there.
+            anyhow::bail!("{}: could not be read: {source}", p.display())
         }
         Err(e) => return Err(e.into()),
     };
@@ -387,7 +391,8 @@ fn run_build_cmd(cmd: &str, dir: &std::path::Path) -> anyhow::Result<()> {
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)
-        .status()?;
+        .status()
+        .map_err(|e| anyhow::anyhow!("could not run build_cmd `{cmd}` in {}: {e}", dir.display()))?;
     if !status.success() {
         match status.code() {
             Some(c) => anyhow::bail!("build_cmd failed (exit {c}); nothing was published"),
@@ -670,8 +675,10 @@ async fn run() -> anyhow::Result<ExitCode> {
             };
 
             if dry_run {
-                if let (None, Some(cmd)) = (&file, &entry.build_cmd) {
-                    println!("would run: {cmd}   (in {})", m.dir().display());
+                if file.is_none() && !no_build {
+                    if let Some(cmd) = &entry.build_cmd {
+                        println!("would run: {cmd}   (in {})", m.dir().display());
+                    }
                 }
                 println!(
                     "would publish {}/{} {} {} from {}",
@@ -694,19 +701,28 @@ async fn run() -> anyhow::Result<ExitCode> {
             // output, so an mtime comparison would reject legitimate no-op
             // rebuilds.
             //
-            // The base-directory hint belongs only to a manifest `path` — a
-            // path accidentally written relative to the cwd is the mistake it
-            // exists to catch. A positional argument IS cwd-relative, so
-            // saying the same thing about it would be false.
-            if !path.is_file() {
+            // The base-directory hint belongs only to a manifest `path` that
+            // is itself relative — a path accidentally written relative to
+            // the cwd is the mistake it exists to catch. An absolute `path`
+            // was passed through unchanged by `resolved_path`, so the hint
+            // would be false for it. A positional argument IS cwd-relative,
+            // so saying the same thing about it would also be false.
+            let what = if path.is_file() {
+                None
+            } else if path.exists() {
+                Some("is not a regular file")
+            } else {
+                Some("does not exist")
+            };
+            if let Some(what) = what {
                 match (&file, &entry.path) {
-                    (None, Some(declared)) => anyhow::bail!(
-                        "{} does not exist (path is relative to {}, where {} lives)",
+                    (None, Some(declared)) if declared.is_relative() => anyhow::bail!(
+                        "{} {what} (path is relative to {}, where {} lives)",
                         declared.display(),
                         m.dir().display(),
-                        manifest::MANIFEST_NAME
+                        m.path.display()
                     ),
-                    _ => anyhow::bail!("{} does not exist", path.display()),
+                    _ => anyhow::bail!("{} {what}", path.display()),
                 }
             }
 

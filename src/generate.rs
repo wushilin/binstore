@@ -95,12 +95,6 @@ pub struct ManifestOpts {
     pub name: Option<String>,
     pub install: Option<String>,
     pub pin: Option<String>,
-    /// Whether `cargo metadata` found a project at the current directory.
-    /// Controls only the placeholder comment written when `name` is absent —
-    /// "name and version come from Cargo.toml" is a real instruction when
-    /// there is a Cargo.toml to supply them and a false claim when there
-    /// isn't.
-    pub cargo_detected: bool,
 }
 
 /// Render a TOML value using the real serializer instead of hand-rolled
@@ -255,16 +249,13 @@ pub fn project_manifest(o: &ManifestOpts) -> Result<String, GenError> {
     );
     s.push_str(&format!("endpoint = {}\n\n[[artifact]]\n", q(&o.endpoint)));
     s.push_str(&format!("group = {}\n", q(&o.group)));
-    match (&o.name, o.cargo_detected) {
-        (Some(n), _) => s.push_str(&format!("name = {}\n", q(n))),
-        // Only true when `cargo metadata` actually found a project here —
-        // otherwise nothing is going to supply a name, and the comment would
-        // be a false claim rather than useful guidance.
-        (None, true) => s.push_str("# name and version come from Cargo.toml\n"),
-        (None, false) => {
-            s.push_str("# no Rust package found in this directory; set name (and version) by hand, or pass --name\n")
-        }
+    match &o.name {
+        Some(n) => s.push_str(&format!("name = {}\n", q(n))),
+        None => s.push_str("# name = \"...\"\n"),
     }
+    s.push_str("# version = \"1.0.0\"                    # or pass --version\n");
+    s.push_str("# path = \"target/release/BINARY\"       # the binary to upload\n");
+    s.push_str("# build_cmd = \"cargo build --release\"  # run before uploading\n");
     if let Some(p) = &o.pin {
         s.push_str(&format!("pin = {}\n", q(p)));
     }
@@ -397,7 +388,6 @@ mod tests {
             name: Some("tlsproxy".into()),
             install: Some("/usr/local/bin/tlsproxy".into()),
             pin: Some("5.0".into()),
-            cargo_detected: false,
         };
         let text = project_manifest(&o).unwrap();
         let m = crate::manifest::parse(&text, std::path::Path::new("/p/binstore.toml")).unwrap();
@@ -531,7 +521,6 @@ mod tests {
             name: Some(TRICKY.into()),
             install: None,
             pin: None,
-            cargo_detected: false,
         };
         let text = project_manifest(&o).unwrap();
         let m = crate::manifest::parse(&text, std::path::Path::new("/p/binstore.toml")).unwrap();
@@ -725,7 +714,6 @@ mod tests {
                 name: Some("tlsproxy".into()),
                 install: None,
                 pin: None,
-                cargo_detected: false,
             })
             .unwrap_err();
             assert!(
@@ -776,26 +764,28 @@ mod tests {
     }
 
     #[test]
-    fn project_manifest_comment_reflects_whether_cargo_was_actually_detected() {
-        let with_cargo = ManifestOpts {
+    fn project_manifest_offers_the_fields_publish_actually_needs() {
+        let o = ManifestOpts {
             endpoint: "https://x".into(),
             group: "tools".into(),
-            name: None,
+            name: Some("tlsproxy".into()),
             install: None,
             pin: None,
-            cargo_detected: true,
         };
-        let text = project_manifest(&with_cargo).unwrap();
-        assert!(text.contains("Cargo.toml"), "{text}");
+        let text = project_manifest(&o).unwrap();
+        // It still has to parse.
+        let m = crate::manifest::parse(&text, std::path::Path::new("/p/binstore.toml")).unwrap();
+        assert_eq!(m.artifacts[0].name.as_deref(), Some("tlsproxy"));
 
-        let without_cargo = ManifestOpts {
-            cargo_detected: false,
-            ..with_cargo
-        };
-        let text = project_manifest(&without_cargo).unwrap();
+        for field in ["version", "path", "build_cmd"] {
+            assert!(
+                text.contains(field),
+                "the template must show the operator what publish needs: {text}"
+            );
+        }
         assert!(
-            !text.contains("Cargo.toml"),
-            "no Cargo.toml was found; the comment must not claim one supplies the name: {text}"
+            !text.to_lowercase().contains("cargo.toml"),
+            "nothing reads Cargo.toml any more: {text}"
         );
     }
 }

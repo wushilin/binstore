@@ -35,6 +35,46 @@ pub struct ArtifactEntry {
     /// vacate the stable path that service units point at.
     #[serde(default)]
     pub suffix: String,
+    /// The binary to upload, relative to the directory holding the manifest.
+    /// Push-side only: nothing on the `sync` path reads it.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Run through `sh -c` in the manifest directory before uploading.
+    /// Push-side only, and deliberately so — see the security note in the spec.
+    #[serde(default)]
+    pub build_cmd: Option<String>,
+}
+
+impl ArtifactEntry {
+    /// `path`, resolved against the directory holding the manifest. An
+    /// absolute path is used unchanged.
+    pub fn resolved_path(&self, manifest_dir: &Path) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                manifest_dir.join(p)
+            }
+        })
+    }
+}
+
+impl Manifest {
+    /// The directory holding this manifest: the base for `path` and the
+    /// working directory for `build_cmd`.
+    ///
+    /// `Path::parent()` on a bare relative filename like `binstore.toml`
+    /// returns `Some("")`, not `None` — the empty path, which is not `.` to
+    /// `Command::current_dir` or `Path::join`. A `--manifest release.toml`
+    /// run from the project root would otherwise resolve `path` against ""
+    /// and hand `build_cmd` an empty `current_dir`, which fails with a bare
+    /// ENOENT that names neither the manifest nor the command.
+    pub fn dir(&self) -> &Path {
+        match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -422,16 +462,12 @@ pub struct ResolvedCoords {
     pub name: String,
     pub arch: String,
     pub version: String,
-    /// Set when the manifest overrode a value cargo also supplied, so publish
-    /// can print it before any bytes move.
-    pub note: Option<String>,
 }
 
-/// Flag beats manifest beats cargo beats default.
+/// Flag beats manifest beats default.
 pub fn resolve_coords(
     entry: &ArtifactEntry,
     flags: &CoordFlags,
-    cargo: Option<&crate::cargo::CargoPackage>,
     host_arch: &str,
 ) -> Result<ResolvedCoords, ManifestError> {
     let group = flags.group.clone().unwrap_or_else(|| entry.group.clone());
@@ -440,8 +476,7 @@ pub fn resolve_coords(
         .name
         .clone()
         .or_else(|| entry.name.clone())
-        .or_else(|| cargo.map(|c| c.name.clone()))
-        .ok_or_else(|| ManifestError::MissingField {
+        .ok_or(ManifestError::MissingField {
             field: "name",
             hint: "set `name` in the manifest or pass --name",
         })?;
@@ -452,27 +487,14 @@ pub fn resolve_coords(
         .or_else(|| entry.arch.clone())
         .unwrap_or_else(|| host_arch.to_string());
 
-    let mut note = None;
-    let version = match (&flags.version, &entry.version, cargo) {
-        (Some(v), _, _) => v.clone(),
-        (None, Some(v), Some(c)) => {
-            if v != &c.version {
-                note = Some(format!(
-                    "manifest version {v} overrides Cargo.toml {}",
-                    c.version
-                ));
-            }
-            v.clone()
-        }
-        (None, Some(v), None) => v.clone(),
-        (None, None, Some(c)) => c.version.clone(),
-        (None, None, None) => {
-            return Err(ManifestError::MissingField {
-                field: "version",
-                hint: "set `version` in the manifest or pass --version",
-            })
-        }
-    };
+    let version = flags
+        .version
+        .clone()
+        .or_else(|| entry.version.clone())
+        .ok_or(ManifestError::MissingField {
+            field: "version",
+            hint: "set `version` in the manifest or pass --version",
+        })?;
 
     // Refuse rather than strip: publishing `1.0.0-rc.1` as plain `1.0.0` would
     // let a release candidate outrank and impersonate the real release.
@@ -487,7 +509,6 @@ pub fn resolve_coords(
         name,
         arch,
         version,
-        note,
     })
 }
 
@@ -516,7 +537,7 @@ install = "/usr/local/bin/tlsproxy"
         assert_eq!(a.group, "tools");
         assert_eq!(a.name.as_deref(), Some("tlsproxy"));
         assert_eq!(a.suffix, "", "suffix defaults to empty, never a version");
-        assert!(a.version.is_none(), "version is absent so Cargo.toml supplies it");
+        assert!(a.version.is_none(), "version is absent from this manifest and nothing infers it");
     }
 
     #[test]
@@ -950,17 +971,6 @@ admin_user = "admin"
         );
     }
 
-    use crate::cargo::CargoPackage;
-
-    fn pkg(version: &str) -> CargoPackage {
-        CargoPackage {
-            name: "tlsproxy".into(),
-            version: version.into(),
-            target_directory: PathBuf::from("/proj/target"),
-            bins: vec!["tlsproxy".into()],
-        }
-    }
-
     fn entry() -> ArtifactEntry {
         parse(ONE, &p()).unwrap().artifacts.remove(0)
     }
@@ -970,23 +980,14 @@ admin_user = "admin"
     }
 
     #[test]
-    fn version_comes_from_cargo_when_the_manifest_omits_it() {
-        let r = resolve_coords(&entry(), &no_flags(), Some(&pkg("5.0.1")), "amd64").unwrap();
+    fn the_manifest_version_is_used_when_no_flag_overrides_it() {
+        let mut e = entry();
+        e.version = Some("9.9.9".into());
+        let r = resolve_coords(&e, &no_flags(), "amd64").unwrap();
         assert_eq!(r.group, "tools");
         assert_eq!(r.name, "tlsproxy");
         assert_eq!(r.arch, "amd64");
-        assert_eq!(r.version, "5.0.1");
-        assert!(r.note.is_none(), "nothing was overridden");
-    }
-
-    #[test]
-    fn a_manifest_version_wins_and_says_so() {
-        let mut e = entry();
-        e.version = Some("9.9.9".into());
-        let r = resolve_coords(&e, &no_flags(), Some(&pkg("5.0.1")), "amd64").unwrap();
         assert_eq!(r.version, "9.9.9");
-        let note = r.note.expect("an override must be announced");
-        assert!(note.contains("5.0.1") && note.contains("9.9.9"), "{note}");
     }
 
     #[test]
@@ -994,15 +995,15 @@ admin_user = "admin"
         let mut e = entry();
         e.version = Some("9.9.9".into());
         let flags = CoordFlags { version: Some("7.0.0".into()), ..no_flags() };
-        let r = resolve_coords(&e, &flags, Some(&pkg("5.0.1")), "amd64").unwrap();
+        let r = resolve_coords(&e, &flags, "amd64").unwrap();
         assert_eq!(r.version, "7.0.0");
     }
 
     #[test]
-    fn a_prerelease_cargo_version_is_refused_not_stripped() {
-        let err = resolve_coords(&entry(), &no_flags(), Some(&pkg("1.0.0-rc.1")), "amd64")
-            .unwrap_err()
-            .to_string();
+    fn a_prerelease_version_is_refused_not_stripped() {
+        let mut e = entry();
+        e.version = Some("1.0.0-rc.1".into());
+        let err = resolve_coords(&e, &no_flags(), "amd64").unwrap_err().to_string();
         assert!(err.contains("1.0.0-rc.1"), "{err}");
         assert!(err.contains("--version"), "must say how to proceed: {err}");
         assert!(
@@ -1012,16 +1013,72 @@ admin_user = "admin"
     }
 
     #[test]
-    fn a_non_rust_project_needs_a_version_in_the_manifest() {
-        let err = resolve_coords(&entry(), &no_flags(), None, "amd64").unwrap_err();
-        assert!(err.to_string().contains("version"), "{err}");
+    fn path_and_build_cmd_round_trip() {
+        let text = r#"
+endpoint = "https://s.example"
+
+[[artifact]]
+group = "tools"
+name = "tlsproxy"
+version = "5.0.1"
+path = "target/release/tlsproxy"
+build_cmd = "cargo build --release && strip target/release/tlsproxy"
+"#;
+        let m = parse(text, Path::new("/repo/binstore.toml")).unwrap();
+        let e = &m.artifacts[0];
+        assert_eq!(e.path.as_deref(), Some(Path::new("target/release/tlsproxy")));
+        assert_eq!(
+            e.build_cmd.as_deref(),
+            Some("cargo build --release && strip target/release/tlsproxy")
+        );
+    }
+
+    /// `publish` is run from wherever the operator happens to be and the
+    /// manifest is found by walking up, so resolving against the cwd would make
+    /// one manifest mean different things from different directories.
+    #[test]
+    fn a_relative_path_resolves_against_the_manifest_directory() {
+        let m = parse(
+            "endpoint = \"https://s.example\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"t\"\nversion = \"1.0.0\"\npath = \"target/release/t\"\n",
+            Path::new("/repo/binstore.toml"),
+        )
+        .unwrap();
+        assert_eq!(m.dir(), Path::new("/repo"));
+        assert_eq!(
+            m.artifacts[0].resolved_path(m.dir()),
+            Some(PathBuf::from("/repo/target/release/t"))
+        );
+    }
+
+    /// `Path::new("binstore.toml").parent()` is `Some("")`, not `None` — the
+    /// bug Critical 1 was about. A bare relative `--manifest` must still
+    /// resolve `path`/`build_cmd` against the current directory, not against
+    /// the empty path.
+    #[test]
+    fn a_bare_relative_manifest_name_resolves_dir_to_the_current_directory() {
+        let m = parse(ONE, Path::new("binstore.toml")).unwrap();
+        assert_eq!(m.dir(), Path::new("."));
     }
 
     #[test]
-    fn the_name_defaults_to_the_cargo_package_name() {
+    fn an_absolute_path_is_left_alone() {
+        let m = parse(
+            "endpoint = \"https://s.example\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"t\"\nversion = \"1.0.0\"\npath = \"/opt/build/t\"\n",
+            Path::new("/repo/binstore.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            m.artifacts[0].resolved_path(m.dir()),
+            Some(PathBuf::from("/opt/build/t"))
+        );
+    }
+
+    #[test]
+    fn an_entry_with_no_version_anywhere_is_refused() {
         let mut e = entry();
-        e.name = None;
-        let r = resolve_coords(&e, &no_flags(), Some(&pkg("5.0.1")), "amd64").unwrap();
-        assert_eq!(r.name, "tlsproxy");
+        e.version = None;
+        let err = resolve_coords(&e, &no_flags(), "amd64").unwrap_err().to_string();
+        assert!(err.contains("version"), "{err}");
+        assert!(err.contains("--version"), "must say how to proceed: {err}");
     }
 }

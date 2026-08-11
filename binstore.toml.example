@@ -2,7 +2,11 @@
 endpoint = "http://127.0.0.1:8899"
 
 [[artifact]]
-group = "tools"
-# name, version and the binary come from Cargo.toml
+group     = "tools"
+name      = "binstore"
+version   = "0.1.0"                    # or pass --version
+path      = "target/release/binstore"  # the binary to upload
+build_cmd = "cargo build --release"    # run before uploading
+
 pin     = "0.1"
 install = "/usr/local/bin/binstore"

@@ -63,7 +63,7 @@ straight into your shell's scrollback and history, so it is opt-in and never
 the default.
 
 `gen-credentials` (per-user credentials, see below) and `init` (the project
-manifest, see "Publishing from a Rust project") follow the same two rules.
+manifest, see "Publishing a project") follow the same two rules.
 
 ## Run the server
 
@@ -100,7 +100,7 @@ sweep_grace_secs = 3600          # never collect a blob younger than this
 ```
 
 `binstore-server.toml` is the default because `binstore.toml` is already taken:
-that name is the *project manifest* (see "Publishing from a Rust project"), a
+that name is the *project manifest* (see "Publishing a project"), a
 different schema entirely. The two files share nothing but a directory.
 
 Exactly one server may run against a prefix — SlateDB is single-writer.
@@ -253,37 +253,64 @@ two different builds. Multi-range requests are declined and served whole, as RFC
 `curl -H "Authorization: Bearer $read_token" https://binstore.internal:8080/client.sh` is a complete
 client needing only `curl` and `sha256sum`, with the same commands and exit codes.
 
-### Publishing from a Rust project
+### Publishing a project
 
 `binstore.toml` sits in the repository root and is committed. It names the
-endpoint but never a credential:
+endpoint but never a credential. `path` and `build_cmd` are what turn an
+`[[artifact]]` into something `publish` can act on:
 
 ```toml
 endpoint = "https://binstore.internal:8080"
 
 [[artifact]]
-group   = "tools"
-pin     = "5.0"
-install = "/usr/local/bin/tlsproxy"
+group     = "tools"
+name      = "tlsproxy"
+version   = "5.0.1"                    # or pass --version
+path      = "target/release/tlsproxy"  # the binary to upload
+build_cmd = "cargo build --release"    # run before uploading
+
+install = "/usr/local/bin/tlsproxy"    # pull side
+pin     = "5.x"
 ```
 
-`binstore init --endpoint https://binstore.internal:8080 --group tools` writes
-a starting point like this one, prefilled from `Cargo.toml` when there is one
-in the current directory — same refuse-don't-overwrite and mode rules as the
-other generators (this file isn't a secret, so it's written world-readable,
-mode 0644, meant to be committed).
+- `path` is relative to the directory holding `binstore.toml` — not to
+  wherever you happen to run `binstore` from — so `publish` finds it
+  regardless of your working directory; an absolute path is used unchanged.
+- `build_cmd` runs through `sh -c` in that same directory, and is echoed
+  before it runs.
+- Version comes from the entry's `version` or `--version`. Nothing reads
+  `Cargo.toml`; with neither, `publish` refuses. A pre-release version such
+  as `1.0.0-rc.1` is refused too, rather than stripped: published as plain
+  `1.0.0` it would outrank the real release.
 
-Name, version and the binary path come from `Cargo.toml` via `cargo metadata`,
-so workspace-inherited versions work.
+**`publish` executes `build_cmd`; `sync` never does.** `build_cmd` is
+arbitrary code sitting in a committed file, so running it is the same bargain
+`cargo build` already makes with `build.rs` — whoever can land a change to
+`binstore.toml` can run code on whatever machine executes `publish`. That is
+fine on a developer's laptop or in CI, the two places `publish` runs. `sync`
+is the pull side — the one that runs unattended on every server in the
+fleet — and it never touches `build_cmd`; it only ever installs bytes the
+store already accepted. A Rust project is not special-cased any more: it is
+just a project whose `build_cmd` happens to be `cargo build --release`.
+
+`binstore init --endpoint https://binstore.internal:8080 --group tools`
+writes a starting point like this one: `group` and `endpoint` from the flags,
+`name` prefilled from the current directory's name (`--name` overrides it),
+and commented `version` / `path` / `build_cmd` placeholders to fill in or
+uncomment — same refuse-don't-overwrite and mode rules as the other
+generators (this file isn't a secret, so it's written world-readable, mode
+0644, meant to be committed).
 
 ```sh
-binstore publish              # builds, then publishes
-binstore publish --no-build   # publishes what is already built
-binstore publish --dry-run    # resolves and prints, uploads nothing
+binstore publish                     # runs build_cmd, then publishes path
+binstore publish --no-build          # publishes what is already at path; build_cmd does not run
+binstore publish --dry-run           # resolves everything and prints; runs no build, uploads nothing
+binstore publish ./some/other/binary # an explicit binary wins over `path` and suppresses the build
 ```
 
-A pre-release version such as `1.0.0-rc.1` is refused rather than stripped:
-published as plain `1.0.0` it would outrank the real release.
+`--dry-run` still resolves credentials — a dry run that can't reach its
+endpoint isn't a successful one — so it fails wherever the real `publish`
+would fail on auth, even though it builds nothing and `path` need not exist.
 
 Credentials resolve by endpoint, so nothing has to stay in sync between the
 manifest and wherever the machine's secrets live:

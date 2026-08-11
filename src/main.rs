@@ -712,10 +712,7 @@ async fn run() -> anyhow::Result<ExitCode> {
                 arch: arch.clone(),
                 version: version.clone(),
             };
-            let r = manifest::resolve_coords(entry, &flags, pkg.as_ref(), &host)?;
-            if let Some(note) = &r.note {
-                println!("note: {note}");
-            }
+            let r = manifest::resolve_coords(entry, &flags, &host)?;
 
             let path = match (&file, &pkg) {
                 (Some(f), _) => f.clone(),

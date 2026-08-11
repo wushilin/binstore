@@ -376,19 +376,6 @@ fn client_for_manifest(m: &Manifest, config: &Option<PathBuf>) -> anyhow::Result
     )?)
 }
 
-/// True when a `cargo metadata` failure means "no Cargo.toml here" rather
-/// than a real problem. Matches cargo's own wording (`could not find
-/// \`Cargo.toml\` in ... or any parent directory`) instead of treating every
-/// failure the same way — a malformed `Cargo.toml` or a resolver error is
-/// worth surfacing to the operator, not silently folding into "not a Rust
-/// project".
-fn cargo_metadata_says_no_project(e: &binstore::cargo::CargoError) -> bool {
-    matches!(
-        e,
-        binstore::cargo::CargoError::Failed(msg) if msg.contains("could not find `Cargo.toml`")
-    )
-}
-
 /// Run an artifact's `build_cmd` through a shell, in the manifest's directory.
 ///
 /// A shell, because build lines are written with `&&`, pipes and environment
@@ -842,24 +829,18 @@ async fn run() -> anyhow::Result<ExitCode> {
 
         Command::Init { out, endpoint, group, name, install, pin } => {
             let cwd = std::env::current_dir()?;
-            let pkg = match binstore::cargo::run_metadata(&cwd) {
-                Ok(p) => Some(p),
-                // "No Cargo.toml here" is the common, unremarkable case for a
-                // non-Rust project: `init` still works, just without a name
-                // to prefill. Any other cargo failure (a broken Cargo.toml,
-                // a resolver error) is a real problem the operator should
-                // see now, not something to silently paper over by treating
-                // it the same as "not a Rust project".
-                Err(ref e) if cargo_metadata_says_no_project(e) => None,
-                Err(e) => return Err(e.into()),
-            };
-            let cargo_detected = pkg.is_some();
-            let name = name.or_else(|| pkg.as_ref().map(|p| p.name.clone()));
+            // The directory name is the best guess available now that nothing
+            // reads Cargo.toml. It is only a prefill: --name overrides it, and
+            // the emitted template shows every field publish needs.
+            let name = name.or_else(|| {
+                cwd.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            });
             let install = install.or_else(|| {
                 name.as_ref().map(|n| format!("/usr/local/bin/{n}"))
             });
             let o = binstore::generate::ManifestOpts {
-                endpoint, group, name, install, pin, cargo_detected,
+                endpoint, group, name, install, pin,
             };
             // Not a secret: this file is meant to be committed.
             emit(&out, &binstore::generate::project_manifest(&o)?, false)
@@ -1191,27 +1172,4 @@ mod tests {
         assert!(endpoint_credentials(&dir.path().join("nope")).unwrap().is_none());
     }
 
-    #[test]
-    fn cargo_metadata_says_no_project_matches_cargos_own_missing_manifest_wording() {
-        let e = binstore::cargo::CargoError::Failed(
-            "could not find `Cargo.toml` in `/tmp/x` or any parent directory".into(),
-        );
-        assert!(cargo_metadata_says_no_project(&e));
-    }
-
-    /// A `Failed` cargo error that is NOT the "no Cargo.toml" message is a
-    /// real problem (a broken manifest, a resolver failure) and must not be
-    /// folded into "not a Rust project" — `Init` needs to surface it instead
-    /// of silently proceeding without a name.
-    #[test]
-    fn cargo_metadata_says_no_project_rejects_other_cargo_failures() {
-        let e = binstore::cargo::CargoError::Failed("error: failed to parse manifest".into());
-        assert!(!cargo_metadata_says_no_project(&e));
-    }
-
-    #[test]
-    fn cargo_metadata_says_no_project_rejects_non_failed_variants() {
-        let e = binstore::cargo::CargoError::Spawn("cargo not on PATH".into());
-        assert!(!cargo_metadata_says_no_project(&e));
-    }
 }

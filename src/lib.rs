@@ -6,7 +6,6 @@
 pub mod api;
 pub mod arch;
 pub mod auth;
-pub mod cargo;
 pub mod client;
 pub mod config;
 pub mod generate;

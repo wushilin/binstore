@@ -112,22 +112,6 @@ impl Server {
     }
 }
 
-/// One test here genuinely compiles something, and cargo and rustup live under
-/// `HOME` — which the harness moves. Pin their directories to the real ones so
-/// moving `HOME` cannot turn "cargo metadata" into "rustup could not choose a
-/// version of cargo". Publishing a prebuilt binary needs none of this: `publish`
-/// no longer consults cargo when nothing would read the answer.
-fn preserve_toolchain_paths(cmd: &mut Command) {
-    let Some(real_home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-        return;
-    };
-    for (var, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
-        if std::env::var_os(var).is_none() {
-            cmd.env(var, real_home.join(dir));
-        }
-    }
-}
-
 /// Run the real CLI in `dir` with a hermetic environment.
 ///
 /// `HOME` points at a scratch directory and every `BINSTORE_*` variable is
@@ -143,11 +127,9 @@ fn binstore_with(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Outpu
     let home = dir.join(".home");
     std::fs::create_dir_all(&home).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_binstore"));
-    preserve_toolchain_paths(&mut cmd);
     cmd.current_dir(dir)
         .args(args)
         .env("HOME", &home)
-        .env("CARGO_TARGET_DIR", dir.join("target"))
         .env_remove("BINSTORE_ENDPOINT")
         .env_remove("BINSTORE_READ_TOKEN")
         .env_remove("BINSTORE_ADMIN_USER")
@@ -231,61 +213,6 @@ version = "5.0.1"
     assert!(
         s.builds().await.is_empty(),
         "--dry-run must upload nothing at all"
-    );
-}
-
-/// Publishing a binary someone else built must not require a Rust toolchain.
-/// Requiring `cargo metadata` to succeed made cargo simply not being on PATH
-/// (`CargoError::Spawn`) fatal, even with the binary supplied and the manifest
-/// naming both the artifact and its version — a run where cargo's answer is
-/// never read.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_needs_no_cargo_when_the_manifest_supplies_everything() {
-    let s = server().await;
-    let dir = tempfile::tempdir().unwrap();
-    write(
-        &dir.path().join("binstore.toml"),
-        &format!(
-            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
-            s.base
-        ),
-    );
-    write(&dir.path().join("payload"), "prebuilt bytes");
-    let no_cargo = [("PATH", "/usr/bin:/bin")];
-
-    let out = binstore_with(
-        dir.path(),
-        &[
-            "--config",
-            &client_config(dir.path(), &s.base),
-            "publish",
-            "payload",
-        ],
-        &no_cargo,
-    );
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(stdout(&out).contains("published 5.0.1.1"), "{}", stdout(&out));
-    assert_eq!(s.builds().await.len(), 1);
-
-    // But when the version can only come from the package, cargo's absence is
-    // a real failure and must be reported as one.
-    write(
-        &dir.path().join("noversion.toml"),
-        &format!(
-            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\n",
-            s.base
-        ),
-    );
-    let out = binstore_with(
-        dir.path(),
-        &["publish", "--dry-run", "--manifest", "noversion.toml", "payload"],
-        &no_cargo,
-    );
-    assert_eq!(code(&out), 50, "{}", stdout(&out));
-    assert!(
-        stderr(&out).contains("cargo"),
-        "the operator must be told cargo is why: {}",
-        stderr(&out)
     );
 }
 
@@ -639,5 +566,173 @@ async fn dry_run_fails_where_the_real_publish_would_fail_on_credentials() {
         stderr(&out).contains("no credentials for"),
         "a dry run that cannot reach its endpoint is not a successful dry run: {}",
         stderr(&out)
+    );
+}
+
+/// The manifest is found by walking up, so `build_cmd` must run where the
+/// manifest lives — otherwise `publish` from a subdirectory either fails or,
+/// worse, uploads a stale binary from an unexpected tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_cmd_runs_in_the_manifest_directory_and_its_output_is_published() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            r#"
+endpoint = "{}"
+
+[[artifact]]
+group = "tools"
+name = "tlsproxy"
+version = "5.0.1"
+path = "build/tlsproxy"
+build_cmd = "mkdir -p build && printf 'built bytes' > build/tlsproxy"
+"#,
+            s.base
+        ),
+    );
+    let deep = dir.path().join("src/deep");
+    std::fs::create_dir_all(&deep).unwrap();
+
+    // Run from a subdirectory: the manifest is discovered by walking up.
+    let out = binstore(
+        &deep,
+        &["--config", &client_config(dir.path(), &s.base), "publish"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        dir.path().join("build/tlsproxy").exists(),
+        "build_cmd must run in the manifest directory, not the cwd"
+    );
+    assert!(!deep.join("build").exists(), "and not in the cwd");
+
+    let builds = s.builds().await;
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    assert_eq!(builds[0]["size"], "built bytes".len());
+}
+
+/// A failed build must stop the publish, not upload whatever binary happens to
+/// be lying around from the last successful one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_aborts_before_uploading_when_build_cmd_fails() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\npath = \"stale\"\nbuild_cmd = \"exit 3\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("stale"), "stale bytes from an older build");
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &client_config(dir.path(), &s.base), "publish"],
+    );
+    assert_eq!(code(&out), 50, "a local failure exits 50: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("build_cmd failed"),
+        "the operator must be told the build is why: {}",
+        stderr(&out)
+    );
+    assert!(
+        s.builds().await.is_empty(),
+        "nothing may reach the store when the build failed"
+    );
+}
+
+/// A `path` that is accidentally relative to the cwd is the mistake this check
+/// exists to catch, so the message has to name the directory it resolved from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_produces_nothing_at_path_is_an_error() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\npath = \"build/tlsproxy\"\nbuild_cmd = \"true\"\n",
+            s.base
+        ),
+    );
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &client_config(dir.path(), &s.base), "publish"],
+    );
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("build/tlsproxy"), "must name the path: {err}");
+    assert!(
+        err.contains(&dir.path().display().to_string()),
+        "and the directory it resolved against: {err}"
+    );
+    assert!(s.builds().await.is_empty());
+}
+
+/// `--dry-run` says "upload nothing"; running an arbitrary build command is a
+/// side effect that promise does not cover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dry_run_does_not_run_build_cmd() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\npath = \"out\"\nbuild_cmd = \"touch SENTINEL\"\n",
+            s.base
+        ),
+    );
+
+    let out = binstore(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        !dir.path().join("SENTINEL").exists(),
+        "--dry-run must not execute build_cmd"
+    );
+    assert!(
+        !dir.path().join("out").exists(),
+        "and must not require the binary to exist either"
+    );
+    assert!(s.builds().await.is_empty());
+}
+
+/// `build_cmd` is an arbitrary command in a committed file. `sync` is what runs
+/// on servers, pulling binaries, and it must never execute it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_never_runs_build_cmd() {
+    let s = server().await;
+    s.push("5.0.1", "installed bytes").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    let installed = dir.path().join("bin/tlsproxy");
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{base}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\narch = \"amd64\"\ninstall = \"{p}\"\npath = \"out\"\nbuild_cmd = \"touch SENTINEL\"\n",
+            base = s.base,
+            p = installed.display(),
+        ),
+    );
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &client_config(dir.path(), &s.base), "sync"],
+    );
+    assert_eq!(code(&out), 10, "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), "installed bytes");
+    assert!(
+        !dir.path().join("SENTINEL").exists(),
+        "a committed build_cmd must never execute on the pull side"
     );
 }

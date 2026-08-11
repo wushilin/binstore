@@ -129,9 +129,10 @@ enum Command {
     },
     /// Report inconsistencies without changing anything.
     Fsck,
-    /// Publish a build using binstore.toml, taking name and version from Cargo.toml.
+    /// Publish a build using binstore.toml's `path` and `build_cmd`.
     Publish {
-        /// Binary to publish. Given explicitly, no build is run.
+        /// Binary to publish. Given explicitly, no build is run and the
+        /// manifest's `path` is ignored.
         file: Option<PathBuf>,
         /// Which [[artifact]] to publish, when the manifest declares several.
         #[arg(long)]
@@ -142,21 +143,10 @@ enum Command {
         version: Option<String>,
         #[arg(long)]
         arch: Option<String>,
-        /// Cross-compile target triple.
-        #[arg(long)]
-        target: Option<String>,
-        /// Cargo bin target, when the package has more than one.
-        #[arg(long)]
-        bin: Option<String>,
-        #[arg(long, default_value = "release")]
-        profile: String,
-        /// Comma-separated cargo features.
-        #[arg(long)]
-        features: Option<String>,
-        /// Publish what is already built.
+        /// Publish what is already built, without running build_cmd.
         #[arg(long)]
         no_build: bool,
-        /// Resolve and print, upload nothing.
+        /// Resolve and print, build nothing, upload nothing.
         #[arg(long)]
         dry_run: bool,
         /// Manifest path; by default binstore.toml is found by walking up.
@@ -386,17 +376,6 @@ fn client_for_manifest(m: &Manifest, config: &Option<PathBuf>) -> anyhow::Result
     )?)
 }
 
-/// Would anything read `cargo metadata`'s answer?
-///
-/// Three things can come from cargo: the binary to publish, the artifact's
-/// name, and its version. When the caller supplies the binary and the manifest
-/// (or a flag) supplies the other two, cargo has nothing left to contribute —
-/// and running it anyway makes `publish` fail on a machine with no Rust
-/// toolchain, publishing a prebuilt binary it never needed to compile.
-fn cargo_is_needed(have_file: bool, have_name: bool, have_version: bool) -> bool {
-    !(have_file && have_name && have_version)
-}
-
 /// True when a `cargo metadata` failure means "no Cargo.toml here" rather
 /// than a real problem. Matches cargo's own wording (`could not find
 /// \`Cargo.toml\` in ... or any parent directory`) instead of treating every
@@ -410,25 +389,23 @@ fn cargo_metadata_says_no_project(e: &binstore::cargo::CargoError) -> bool {
     )
 }
 
-/// Compile, unless the caller supplied a path or asked not to.
-fn cargo_build(
-    profile: &str,
-    target: &Option<String>,
-    bin: &str,
-    features: &Option<String>,
-) -> anyhow::Result<()> {
-    let mut cmd = std::process::Command::new("cargo");
-    cmd.args(["build", "--profile", profile, "--bin", bin]);
-    if let Some(t) = target {
-        cmd.args(["--target", t]);
-    }
-    if let Some(f) = features {
-        cmd.args(["--features", f]);
-    }
-    // Inherit stdio so cargo's own diagnostics reach the operator unchanged.
-    let status = cmd.status()?;
+/// Run an artifact's `build_cmd` through a shell, in the manifest's directory.
+///
+/// A shell, because build lines are written with `&&`, pipes and environment
+/// prefixes. Stdio is inherited so the build's own diagnostics reach the
+/// operator unchanged.
+fn run_build_cmd(cmd: &str, dir: &std::path::Path) -> anyhow::Result<()> {
+    println!("running: {cmd}   (in {})", dir.display());
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .status()?;
     if !status.success() {
-        anyhow::bail!("cargo build failed; nothing was published");
+        match status.code() {
+            Some(c) => anyhow::bail!("build_cmd failed (exit {c}); nothing was published"),
+            None => anyhow::bail!("build_cmd was killed by a signal; nothing was published"),
+        }
     }
     Ok(())
 }
@@ -676,32 +653,10 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Publish {
-            file, name, group, version, arch, target, bin,
-            profile, features, no_build, dry_run, manifest: manifest_path,
+            file, name, group, version, arch, no_build, dry_run, manifest: manifest_path,
         } => {
             let m = load_manifest(&manifest_path)?;
             let entry: &ArtifactEntry = m.select(name.as_deref())?;
-
-            let dir = std::env::current_dir()?;
-            // Don't ask cargo for what nothing is going to read. When the
-            // binary is given and the manifest names both the artifact and its
-            // version, `pkg` is never consulted, and requiring cargo anyway
-            // makes publishing a prebuilt binary fail on a machine that has no
-            // Rust toolchain at all.
-            //
-            // Where cargo IS needed, only "no Cargo.toml here" is tolerated:
-            // a malformed manifest or a resolver error is a real problem, and
-            // swallowing it published a stale binary silently. Same test
-            // `Init` uses, so the two cannot drift.
-            let pkg = if cargo_is_needed(file.is_some(), entry.name.is_some(), version.is_some() || entry.version.is_some()) {
-                match binstore::cargo::run_metadata(&dir) {
-                    Ok(p) => Some(p),
-                    Err(ref e) if cargo_metadata_says_no_project(e) => None,
-                    Err(e) => return Err(e.into()),
-                }
-            } else {
-                None
-            };
 
             let host = binstore::arch::map_arch(std::env::consts::ARCH);
             // `--name` selects which [[artifact]] to publish; it is not an
@@ -714,32 +669,64 @@ async fn run() -> anyhow::Result<ExitCode> {
             };
             let r = manifest::resolve_coords(entry, &flags, &host)?;
 
-            let path = match (&file, &pkg) {
+            // An explicit binary wins and suppresses the build: that is
+            // already what the positional argument means.
+            let path = match (&file, entry.resolved_path(m.dir())) {
                 (Some(f), _) => f.clone(),
-                (None, Some(p)) => {
-                    let chosen = binstore::cargo::select_bin(p, bin.as_deref())?;
-                    if !no_build {
-                        cargo_build(&profile, &target, &chosen, &features)?;
-                    }
-                    binstore::cargo::binary_path(p, target.as_deref(), &profile, &chosen)
-                }
+                (None, Some(p)) => p,
                 (None, None) => anyhow::bail!(
-                    "not a Rust project; give the binary as an argument"
+                    "artifact `{}` declares no `path`; add `path = \"...\"` to {} \
+                     or give the binary as an argument",
+                    r.name,
+                    m.path.display()
                 ),
             };
+
+            if dry_run {
+                if let (None, Some(cmd)) = (&file, &entry.build_cmd) {
+                    println!("would run: {cmd}   (in {})", m.dir().display());
+                }
+                println!(
+                    "would publish {}/{} {} {} from {}",
+                    r.group, r.name, r.version, r.arch, path.display()
+                );
+                // Still resolved: a dry run that cannot reach its endpoint is
+                // not a successful dry run.
+                client_for_manifest(&m, &cli.config)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            if file.is_none() && !no_build {
+                if let Some(cmd) = &entry.build_cmd {
+                    run_build_cmd(cmd, m.dir())?;
+                }
+            }
+
+            // Checked before credentials are touched. Existence, not
+            // freshness: a build that finds nothing to do does not rewrite its
+            // output, so an mtime comparison would reject legitimate no-op
+            // rebuilds.
+            //
+            // The base-directory hint belongs only to a manifest `path` — a
+            // path accidentally written relative to the cwd is the mistake it
+            // exists to catch. A positional argument IS cwd-relative, so
+            // saying the same thing about it would be false.
+            if !path.is_file() {
+                match (&file, &entry.path) {
+                    (None, Some(declared)) => anyhow::bail!(
+                        "{} does not exist (path is relative to {}, where {} lives)",
+                        declared.display(),
+                        m.dir().display(),
+                        manifest::MANIFEST_NAME
+                    ),
+                    _ => anyhow::bail!("{} does not exist", path.display()),
+                }
+            }
 
             println!(
                 "publishing {}/{} {} {} from {}",
                 r.group, r.name, r.version, r.arch, path.display()
             );
-            // Resolved before the dry-run return, not after: the whole point
-            // of a dry run is to fail wherever the real publish would, and
-            // credentials are the tier most likely to be wrong on a machine
-            // the operator has not published from before.
-            let client = client_for_manifest(&m, &cli.config)?;
-            if dry_run {
-                return Ok(ExitCode::SUCCESS);
-            }
 
             let c = Coords {
                 group: Ident::new(&r.group)?,
@@ -747,6 +734,7 @@ async fn run() -> anyhow::Result<ExitCode> {
                 arch: Ident::new(&r.arch)?,
             };
             let v: Version = r.version.parse()?;
+            let client = client_for_manifest(&m, &cli.config)?;
             let out = match client.push_file(&c, &v, &path).await {
                 Ok(o) => o,
                 Err(e) => return Ok(report(e)),
@@ -1201,30 +1189,6 @@ mod tests {
     fn an_absent_config_is_simply_not_a_source() {
         let dir = tempfile::tempdir().unwrap();
         assert!(endpoint_credentials(&dir.path().join("nope")).unwrap().is_none());
-    }
-
-    /// `publish` must not require a Rust toolchain to upload a binary someone
-    /// else built. Requiring `cargo metadata` to succeed made
-    /// `CargoError::Spawn` — cargo simply not on PATH — fatal even when
-    /// nothing was going to read its answer.
-    #[test]
-    fn cargo_is_consulted_only_when_something_would_read_it() {
-        assert!(
-            !cargo_is_needed(true, true, true),
-            "binary given, name and version in the manifest: cargo has nothing to add"
-        );
-        assert!(
-            cargo_is_needed(false, true, true),
-            "no binary means cargo has to build and locate one"
-        );
-        assert!(
-            cargo_is_needed(true, false, true),
-            "the name would have to come from the package"
-        );
-        assert!(
-            cargo_is_needed(true, true, false),
-            "the version would have to come from the package"
-        );
     }
 
     #[test]

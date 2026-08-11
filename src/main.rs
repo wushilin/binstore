@@ -253,7 +253,7 @@ enum Command {
 }
 
 fn detect_arch() -> String {
-    binstore::cargo::map_arch(std::env::consts::ARCH)
+    binstore::arch::map_arch(std::env::consts::ARCH)
 }
 
 fn coords(group: &str, name: &str, arch: &Option<String>) -> anyhow::Result<Coords> {
@@ -703,7 +703,7 @@ async fn run() -> anyhow::Result<ExitCode> {
                 None
             };
 
-            let host = binstore::cargo::map_arch(std::env::consts::ARCH);
+            let host = binstore::arch::map_arch(std::env::consts::ARCH);
             // `--name` selects which [[artifact]] to publish; it is not an
             // override of the artifact's name, so it is not a coordinate flag.
             let flags = CoordFlags {
@@ -769,7 +769,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             // artifact has already been installed.
             Sidecar::check_source(&m.endpoint, &m.path)?;
             let client = client_for_manifest(&m, &cli.config)?;
-            let host = binstore::cargo::map_arch(std::env::consts::ARCH);
+            let host = binstore::arch::map_arch(std::env::consts::ARCH);
             let mut results = Vec::new();
 
             for entry in &m.artifacts {

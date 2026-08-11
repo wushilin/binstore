@@ -4,6 +4,7 @@
 //! same bucket. See `docs/superpowers/specs` for the design.
 
 pub mod api;
+pub mod arch;
 pub mod auth;
 pub mod cargo;
 pub mod client;

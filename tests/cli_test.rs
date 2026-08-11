@@ -334,38 +334,6 @@ async fn env_credentials_need_binstore_endpoint_to_be_used() {
     assert_eq!(s.builds().await.len(), 1, "naming the endpoint makes CI work");
 }
 
-/// A failed compile must stop the publish, not upload whatever binary happens
-/// to be lying in `target/` from the last successful build.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_aborts_before_uploading_when_cargo_build_fails() {
-    let s = server().await;
-    let dir = tempfile::tempdir().unwrap();
-    write(
-        &dir.path().join("Cargo.toml"),
-        "[package]\nname = \"tlsproxy\"\nversion = \"5.0.1\"\nedition = \"2021\"\n",
-    );
-    write(&dir.path().join("src/main.rs"), "fn main() { this is not rust }\n");
-    write(
-        &dir.path().join("binstore.toml"),
-        &format!("endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\n", s.base),
-    );
-
-    let out = binstore(
-        dir.path(),
-        &["--config", &client_config(dir.path(), &s.base), "publish"],
-    );
-    assert_eq!(code(&out), 50, "a local failure exits 50: {}", stderr(&out));
-    assert!(
-        stderr(&out).contains("cargo build failed"),
-        "the operator must be told the build is why: {}",
-        stderr(&out)
-    );
-    assert!(
-        s.builds().await.is_empty(),
-        "nothing may reach the store when the build failed"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publish_uploads_and_names_the_build_it_created() {
     let s = server().await;

@@ -310,11 +310,28 @@ fn load_manifest(explicit: &Option<PathBuf>) -> anyhow::Result<Manifest> {
 /// Read a `key=value` client config as a credential source bound to the
 /// endpoint that file itself declares.
 ///
-/// An absent or unreadable file is not an error: it just means this tier is
-/// not configured on this machine, and the next one gets its turn.
-fn endpoint_credentials(path: &std::path::Path) -> Option<manifest::EndpointCredentials> {
-    let c = ClientConfig::load(path).ok()?;
-    Some(manifest::EndpointCredentials {
+/// Only a genuinely absent file is `Ok(None)`: the credential chain is
+/// documented to fall through to the next tier, and a machine with no
+/// `~/.config/binstore/credentials.toml` is not misconfigured. Every other
+/// failure — permission denied, a malformed line — is a real problem, and
+/// reporting it as absence sends the operator looking for a missing file that
+/// is in fact sitting right there.
+fn endpoint_credentials(
+    path: &std::path::Path,
+) -> anyhow::Result<Option<manifest::EndpointCredentials>> {
+    let c = match ClientConfig::load(path) {
+        Ok(c) => c,
+        Err(binstore::config::ConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(binstore::config::ConfigError::Io { path: p, source }) => {
+            anyhow::bail!("{} exists but could not be read: {source}", p.display())
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(manifest::EndpointCredentials {
         endpoint: c.endpoint.clone(),
         credentials: Credentials {
             read_token: c.read_token,
@@ -325,7 +342,7 @@ fn endpoint_credentials(path: &std::path::Path) -> Option<manifest::EndpointCred
             source: path.display().to_string(),
             tls_skip_verify: c.tls_skip_verify,
         },
-    })
+    }))
 }
 
 /// Build a `Client` for a manifest's endpoint, resolving credentials through
@@ -336,12 +353,15 @@ fn endpoint_credentials(path: &std::path::Path) -> Option<manifest::EndpointCred
 /// repo — or merging a one-line PR that edits `endpoint =` — is enough to send
 /// this machine's admin password to a host of the author's choosing.
 fn client_for_manifest(m: &Manifest, config: &Option<PathBuf>) -> anyhow::Result<Client> {
-    let explicit = config.as_deref().and_then(endpoint_credentials);
+    let explicit = match config.as_deref() {
+        Some(p) => endpoint_credentials(p)?,
+        None => None,
+    };
     // Only when `--config` was not given, or this file would be both the
     // second tier and the fourth.
     let machine = match config {
         Some(_) => None,
-        None => endpoint_credentials(std::path::Path::new(MACHINE_CONFIG)),
+        None => endpoint_credentials(std::path::Path::new(MACHINE_CONFIG))?,
     };
 
     let user_file = match manifest::user_credentials_path() {
@@ -1151,7 +1171,9 @@ mod tests {
         )
         .unwrap();
 
-        let bound = endpoint_credentials(&path).expect("a readable config is a source");
+        let bound = endpoint_credentials(&path)
+            .unwrap()
+            .expect("a readable config is a source");
         assert_eq!(bound.endpoint, "https://mine.internal:8080");
         assert_eq!(bound.credentials.read_token.as_deref(), Some("machine-secret"));
 
@@ -1177,7 +1199,7 @@ mod tests {
     #[test]
     fn an_absent_config_is_simply_not_a_source() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(endpoint_credentials(&dir.path().join("nope")).is_none());
+        assert!(endpoint_credentials(&dir.path().join("nope")).unwrap().is_none());
     }
 
     /// `publish` must not require a Rust toolchain to upload a binary someone

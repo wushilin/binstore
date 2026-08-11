@@ -590,3 +590,51 @@ async fn sync_refuses_a_corrupt_sidecar_instead_of_treating_it_as_a_first_instal
         "the installed binary must not be silently replaced with an older build"
     );
 }
+
+/// A credential file that exists but cannot be read must say so. Folding every
+/// failure into `None` reported an unreadable `/etc/binstore/config` as merely
+/// "tried", when what actually happened was that the process was blocked
+/// reading the very file holding the credentials it wanted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_config_is_reported_not_treated_as_absent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\nversion = \"5.0.1\"\n",
+            s.base
+        ),
+    );
+    write(&dir.path().join("payload"), "some bytes");
+
+    let conf = dir.path().join("unreadable.conf");
+    write(&conf, &format!("endpoint='{}'\nread_token='{READ_TOKEN}'\n", s.base));
+    std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // root can read anything, so the premise of this test does not hold there.
+    if std::fs::read_to_string(&conf).is_ok() {
+        return;
+    }
+
+    let out = binstore(
+        dir.path(),
+        &["--config", &conf.display().to_string(), "publish", "payload"],
+    );
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("could not be read"),
+        "the operator must be told the file was unreadable: {err}"
+    );
+    assert!(
+        err.contains(&conf.display().to_string()),
+        "and which file it was: {err}"
+    );
+    assert!(
+        !err.contains("no credentials for"),
+        "a file that exists but cannot be read is not an absent one: {err}"
+    );
+    assert!(s.builds().await.is_empty());
+}

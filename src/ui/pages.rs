@@ -123,7 +123,7 @@ pub(super) async fn index(
         if !needle.is_empty() && !format!("{group}/{name}").to_lowercase().contains(&needle) {
             continue;
         }
-        bs.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
+        bs.sort_by_key(|b| std::cmp::Reverse(b.order_key()));
         let latest = bs.iter().find(|b| !b.yanked);
 
         // `seq` is only comparable within one (group, name, arch, version) — see
@@ -270,7 +270,11 @@ pub(super) async fn builds_page(
         Ok(b) => b,
         Err(e) => return error_page(&session.user, &e.to_string()),
     };
-    let builds: Vec<Build> = arch_builds.iter().filter(|b| b.version == v).cloned().collect();
+    let builds: Vec<Build> = arch_builds
+        .iter()
+        .filter(|b| b.version == v)
+        .cloned()
+        .collect();
 
     let now = crate::now_ms();
     // Both computed with `crate::model::resolve`, the function a real client
@@ -285,9 +289,21 @@ pub(super) async fn builds_page(
         // instead — "kept" is the only flag still worth a chip of its own.
         let flags = format!(
             "{}{}{}",
-            if is_version_live { serving_version_badge(&v) } else { String::new() },
-            if is_arch_live { serving_any_badge(c.arch.as_str()) } else { String::new() },
-            if b.protected { chip("kept", "kept") } else { String::new() },
+            if is_version_live {
+                serving_version_badge(&v)
+            } else {
+                String::new()
+            },
+            if is_arch_live {
+                serving_any_badge(c.arch.as_str())
+            } else {
+                String::new()
+            },
+            if b.protected {
+                chip("kept", "kept")
+            } else {
+                String::new()
+            },
         );
         // The filled rail means one thing across the whole UI: what an unpinned
         // client receives. Winning inside a superseded version is a weaker
@@ -299,29 +315,33 @@ pub(super) async fn builds_page(
         } else {
             ""
         };
-        let action = |path: &str, value: bool, label: &str, danger: bool, confirm: Option<String>| {
-            format!(
-                r#"<form class="inline" method="post" action="/ui/{path}"{onsub}>
+        let action =
+            |path: &str, value: bool, label: &str, danger: bool, confirm: Option<String>| {
+                format!(
+                    r#"<form class="inline" method="post" action="/ui/{path}"{onsub}>
 <input type="hidden" name="csrf" value="{csrf}">
 <input type="hidden" name="group" value="{g}"><input type="hidden" name="name" value="{n}">
 <input type="hidden" name="arch" value="{a}"><input type="hidden" name="version" value="{v}">
 <input type="hidden" name="seq" value="{s}"><input type="hidden" name="value" value="{val}">
 <button class="{cls}">{label}</button></form> "#,
-                path = path,
-                onsub = confirm
-                    .map(|m| format!(r#" onsubmit="return confirm('{}')""#, esc(&m).replace('\'', "\\'")))
-                    .unwrap_or_default(),
-                csrf = esc(&session.csrf),
-                g = esc(c.group.as_str()),
-                n = esc(c.name.as_str()),
-                a = esc(c.arch.as_str()),
-                v = esc(&v.to_string()),
-                s = b.seq,
-                val = value,
-                cls = if danger { "danger" } else { "" },
-                label = label
-            )
-        };
+                    path = path,
+                    onsub = confirm
+                        .map(|m| format!(
+                            r#" onsubmit="return confirm('{}')""#,
+                            esc(&m).replace('\'', "\\'")
+                        ))
+                        .unwrap_or_default(),
+                    csrf = esc(&session.csrf),
+                    g = esc(c.group.as_str()),
+                    n = esc(c.name.as_str()),
+                    a = esc(c.arch.as_str()),
+                    v = esc(&v.to_string()),
+                    s = b.seq,
+                    val = value,
+                    cls = if danger { "danger" } else { "" },
+                    label = label
+                )
+            };
         let full = b.full_id();
         let download = format!(
             r#"<a class="btn" href="/api/v1/download/{}/{}/{}/{}/{}">download</a>"#,
@@ -447,7 +467,12 @@ pub(super) async fn artifact_page(
     }
     let arch_live: BTreeMap<Ident, Option<Build>> = by_arch
         .iter()
-        .map(|(a, bs)| (a.clone(), crate::model::resolve(bs.iter(), &Pin::any()).cloned()))
+        .map(|(a, bs)| {
+            (
+                a.clone(),
+                crate::model::resolve(bs.iter(), &Pin::any()).cloned(),
+            )
+        })
         .collect();
 
     // Group by (arch, version) so each row is a version line a pin can select.
@@ -462,9 +487,9 @@ pub(super) async fn artifact_page(
     let now = crate::now_ms();
     let mut keys: Vec<_> = by_key.into_iter().collect();
     keys.sort_by(|a, b| {
-        b.0 .1
-            .cmp(&a.0 .1)
-            .then_with(|| a.0 .0.as_str().cmp(b.0 .0.as_str()))
+        b.0.1
+            .cmp(&a.0.1)
+            .then_with(|| a.0.0.as_str().cmp(b.0.0.as_str()))
     });
 
     let mut rows = String::new();
@@ -489,8 +514,13 @@ pub(super) async fn artifact_page(
         // client gets, `serving *` is what an unpinned one gets.
         let badges = format!(
             "{}{}",
-            live.map(|_| serving_version_badge(&version)).unwrap_or_default(),
-            if is_live { serving_any_badge(arch.as_str()) } else { String::new() },
+            live.map(|_| serving_version_badge(&version))
+                .unwrap_or_default(),
+            if is_live {
+                serving_any_badge(arch.as_str())
+            } else {
+                String::new()
+            },
         );
         rows.push_str(&format!(
             r#"<tr class="{class}"><td class="rail"><span class="dot"></span></td>

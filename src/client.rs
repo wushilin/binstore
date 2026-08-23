@@ -8,7 +8,8 @@
 //! a bad build would freeze precisely the machines running it.
 
 use crate::config::Sidecar;
-use crate::model::{Build, Coords, Pin, Version};
+use crate::model::{Build, Coords, Ident, Pin, Version};
+use crate::store::DeletePlan;
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
 
@@ -35,7 +36,9 @@ pub enum ClientError {
     Unresolved(String),
     #[error("{0}")]
     Local(String),
-    #[error("refusing to move backward: the pin resolves to {server} but {local} is installed and still valid. Use --build or --previous to move deliberately.")]
+    #[error(
+        "refusing to move backward: the pin resolves to {server} but {local} is installed and still valid. Use --build or --previous to move deliberately."
+    )]
     RefusedBackward { server: String, local: String },
 }
 
@@ -52,6 +55,12 @@ impl ClientError {
 }
 
 type Result<T> = std::result::Result<T, ClientError>;
+
+#[derive(Debug, serde::Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
 
 pub struct Client {
     http: reqwest::Client,
@@ -80,7 +89,9 @@ impl Client {
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.http.request(method, format!("{}{}", self.endpoint, path));
+        let mut req = self
+            .http
+            .request(method, format!("{}{}", self.endpoint, path));
         // Admin credentials win when present, since they authorize strictly more.
         if let Some((user, pass)) = &self.admin {
             req = req.basic_auth(user, Some(pass));
@@ -154,21 +165,126 @@ impl Client {
             .map_err(|e| ClientError::Network(e.to_string()))
     }
 
+    async fn get_page<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Page<T>> {
+        let resp = self.send(self.request(reqwest::Method::GET, path)).await?;
+        resp.json()
+            .await
+            .map_err(|e| ClientError::Network(e.to_string()))
+    }
+
+    pub async fn catalog_groups(&self, limit: usize, cursor: Option<&str>) -> Result<Page<String>> {
+        self.get_page(&format!(
+            "/api/v1/catalog/groups?limit={limit}{}",
+            cursor.map(|c| format!("&cursor={c}")).unwrap_or_default()
+        ))
+        .await
+    }
+
+    pub async fn catalog_artifacts(
+        &self,
+        group: &Ident,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<serde_json::Value>> {
+        self.get_page(&format!(
+            "/api/v1/catalog/groups/{group}/artifacts?limit={limit}{}",
+            cursor.map(|c| format!("&cursor={c}")).unwrap_or_default()
+        ))
+        .await
+    }
+
+    pub async fn catalog_versions(
+        &self,
+        group: &Ident,
+        name: &Ident,
+        arch: Option<&Ident>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<String>> {
+        let mut path =
+            format!("/api/v1/catalog/groups/{group}/artifacts/{name}/versions?limit={limit}");
+        if let Some(a) = arch {
+            path.push_str(&format!("&arch={a}"));
+        }
+        if let Some(c) = cursor {
+            path.push_str(&format!("&cursor={c}"));
+        }
+        self.get_page(&path).await
+    }
+
+    pub async fn catalog_builds(
+        &self,
+        c: &Coords,
+        pin: &Pin,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<Build>> {
+        let mut path = format!(
+            "/api/v1/catalog/groups/{}/artifacts/{}/{}/builds?limit={limit}&pin={pin}",
+            c.group, c.name, c.arch
+        );
+        if let Some(cur) = cursor {
+            path.push_str(&format!("&cursor={cur}"));
+        }
+        self.get_page(&path).await
+    }
+
+    pub async fn plan_delete(&self, c: &Coords, selector: &Pin) -> Result<DeletePlan> {
+        let path = format!(
+            "/api/v1/delete/{}/{}/{}/{selector}/plan",
+            c.group, c.name, c.arch
+        );
+        let resp = self
+            .send(self.request(reqwest::Method::POST, &path))
+            .await?;
+        resp.json()
+            .await
+            .map_err(|e| ClientError::Network(e.to_string()))
+    }
+
+    pub async fn execute_delete(
+        &self,
+        c: &Coords,
+        selector: &Pin,
+        token: &str,
+        include_protected: bool,
+    ) -> Result<Vec<Build>> {
+        let path = format!(
+            "/api/v1/delete/{}/{}/{}/{selector}",
+            c.group, c.name, c.arch
+        );
+        let resp =
+            self.send(self.request(reqwest::Method::POST, &path).json(
+                &serde_json::json!({"token": token, "include_protected": include_protected}),
+            ))
+            .await?;
+        resp.json()
+            .await
+            .map_err(|e| ClientError::Network(e.to_string()))
+    }
+
     pub async fn push_file(
         &self,
         c: &Coords,
         v: &Version,
         file: &Path,
     ) -> Result<serde_json::Value> {
-        let bytes = tokio::fs::read(file)
+        let handle = tokio::fs::File::open(file)
             .await
             .map_err(|e| ClientError::Local(format!("reading {}: {e}", file.display())))?;
-        let path = format!(
-            "/api/v1/artifacts/{}/{}/{}/{}",
-            c.group, c.name, c.arch, v
-        );
+        let size = handle
+            .metadata()
+            .await
+            .map_err(|e| ClientError::Local(format!("reading {} metadata: {e}", file.display())))?
+            .len();
+        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(handle));
+        let path = format!("/api/v1/artifacts/{}/{}/{}/{}", c.group, c.name, c.arch, v);
         let resp = self
-            .send(self.request(reqwest::Method::POST, &path).body(bytes))
+            .send(
+                self.request(reqwest::Method::POST, &path)
+                    .header(reqwest::header::CONTENT_LENGTH, size)
+                    .body(body),
+            )
             .await?;
         resp.json()
             .await
@@ -203,7 +319,9 @@ impl Client {
         if let Some(k) = keep {
             path.push_str(&format!("&keep={k}"));
         }
-        let resp = self.send(self.request(reqwest::Method::POST, &path)).await?;
+        let resp = self
+            .send(self.request(reqwest::Method::POST, &path))
+            .await?;
         resp.json()
             .await
             .map_err(|e| ClientError::Network(e.to_string()))
@@ -298,8 +416,12 @@ impl Client {
 
         // rename(2) is atomic and safe against a running executable: the running
         // inode stays alive, so the service can be restarted whenever convenient.
-        std::fs::rename(&tmp, dest)
-            .map_err(|e| cleanup(ClientError::Local(format!("replacing {}: {e}", dest.display()))))?;
+        std::fs::rename(&tmp, dest).map_err(|e| {
+            cleanup(ClientError::Local(format!(
+                "replacing {}: {e}",
+                dest.display()
+            )))
+        })?;
         Ok(())
     }
 }
@@ -307,12 +429,23 @@ impl Client {
 /// Outcome of an update, mapped to the documented exit codes.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    AlreadyCurrent { id: String },
-    Updated { from: String, to: String },
-    RolledBack { from: String, to: String },
+    AlreadyCurrent {
+        id: String,
+    },
+    Updated {
+        from: String,
+        to: String,
+    },
+    RolledBack {
+        from: String,
+        to: String,
+    },
     /// The pin no longer covers what is installed, so the operator changed it
     /// deliberately. Honouring a pin is the whole point of having one.
-    Repinned { from: String, to: String },
+    Repinned {
+        from: String,
+        to: String,
+    },
 }
 
 impl UpdateOutcome {
@@ -665,13 +798,21 @@ mod tests {
     }
 
     fn upd() -> UpdateOutcome {
-        UpdateOutcome::Updated { from: "5.0.1.1".into(), to: "5.0.1.2".into() }
+        UpdateOutcome::Updated {
+            from: "5.0.1.1".into(),
+            to: "5.0.1.2".into(),
+        }
     }
     fn back() -> UpdateOutcome {
-        UpdateOutcome::RolledBack { from: "5.0.1.2".into(), to: "5.0.1.1".into() }
+        UpdateOutcome::RolledBack {
+            from: "5.0.1.2".into(),
+            to: "5.0.1.1".into(),
+        }
     }
     fn cur() -> UpdateOutcome {
-        UpdateOutcome::AlreadyCurrent { id: "5.0.1.1".into() }
+        UpdateOutcome::AlreadyCurrent {
+            id: "5.0.1.1".into(),
+        }
     }
 
     #[test]
@@ -682,7 +823,10 @@ mod tests {
 
     #[test]
     fn aggregate_reports_a_change_so_the_deploy_script_restarts() {
-        assert_eq!(aggregate(&[SyncItem::Ok(cur()), SyncItem::Ok(upd())]), exit::UPDATED);
+        assert_eq!(
+            aggregate(&[SyncItem::Ok(cur()), SyncItem::Ok(upd())]),
+            exit::UPDATED
+        );
     }
 
     #[test]

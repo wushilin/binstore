@@ -82,14 +82,19 @@ pub enum ManifestError {
     #[error("no {MANIFEST_NAME} found in {0} or any parent directory")]
     NotFound(PathBuf),
     #[error("reading {path}: {source}")]
-    Io { path: PathBuf, source: std::io::Error },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("{path}: {reason}")]
     Toml { path: PathBuf, reason: String },
     #[error("{0}: declares no [[artifact]]")]
     Empty(PathBuf),
     #[error("{path}: {count} artifacts declared, so every [[artifact]] needs an explicit `name`")]
     Unnamed { path: PathBuf, count: usize },
-    #[error("{path}: two [[artifact]] entries are both named `{name}`; names are how a command picks one")]
+    #[error(
+        "{path}: two [[artifact]] entries are both named `{name}`; names are how a command picks one"
+    )]
     DuplicateArtifact { path: PathBuf, name: String },
     #[error("no artifact named `{wanted}` in the manifest (have: {have})")]
     NoSuchArtifact { wanted: String, have: String },
@@ -98,8 +103,13 @@ pub enum ManifestError {
     #[error("no credentials for {endpoint}; tried {tried}")]
     NoCredentials { endpoint: String, tried: String },
     #[error("no {field} could be determined; {hint}")]
-    MissingField { field: &'static str, hint: &'static str },
-    #[error("`{version}` is not a binstore version (exactly three numeric components, e.g. 5.0.1); pass --version to publish it under a different one")]
+    MissingField {
+        field: &'static str,
+        hint: &'static str,
+    },
+    #[error(
+        "`{version}` is not a binstore version (exactly three numeric components, e.g. 5.0.1); pass --version to publish it under a different one"
+    )]
     BadVersion { version: String },
 }
 
@@ -380,7 +390,9 @@ pub fn resolve_credentials(
             ));
         }
     } else if (s.env)("BINSTORE_READ_TOKEN").is_some() || (s.env)("BINSTORE_ADMIN_USER").is_some() {
-        tried.push_str("; the environment carries credentials but no BINSTORE_ENDPOINT to bind them to");
+        tried.push_str(
+            "; the environment carries credentials but no BINSTORE_ENDPOINT to bind them to",
+        );
     }
     for source in [&s.explicit, &s.machine].into_iter().flatten() {
         if normalize_endpoint(&source.endpoint) != want {
@@ -398,8 +410,7 @@ pub fn resolve_credentials(
 }
 
 pub fn user_credentials_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".config/binstore/credentials.toml"))
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/binstore/credentials.toml"))
 }
 
 /// Read and parse the per-user credentials file, if any.
@@ -464,28 +475,41 @@ pub struct ResolvedCoords {
     pub version: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIdentity {
+    pub group: String,
+    pub name: String,
+    pub arch: String,
+}
+
+pub fn resolve_identity(
+    entry: &ArtifactEntry,
+    flags: &CoordFlags,
+    host_arch: &str,
+) -> Result<ResolvedIdentity, ManifestError> {
+    Ok(ResolvedIdentity {
+        group: flags.group.clone().unwrap_or_else(|| entry.group.clone()),
+        name: flags.name.clone().or_else(|| entry.name.clone()).ok_or(
+            ManifestError::MissingField {
+                field: "name",
+                hint: "set `name` in the manifest or pass --name",
+            },
+        )?,
+        arch: flags
+            .arch
+            .clone()
+            .or_else(|| entry.arch.clone())
+            .unwrap_or_else(|| host_arch.to_string()),
+    })
+}
+
 /// Flag beats manifest beats default.
 pub fn resolve_coords(
     entry: &ArtifactEntry,
     flags: &CoordFlags,
     host_arch: &str,
 ) -> Result<ResolvedCoords, ManifestError> {
-    let group = flags.group.clone().unwrap_or_else(|| entry.group.clone());
-
-    let name = flags
-        .name
-        .clone()
-        .or_else(|| entry.name.clone())
-        .ok_or(ManifestError::MissingField {
-            field: "name",
-            hint: "set `name` in the manifest or pass --name",
-        })?;
-
-    let arch = flags
-        .arch
-        .clone()
-        .or_else(|| entry.arch.clone())
-        .unwrap_or_else(|| host_arch.to_string());
+    let identity = resolve_identity(entry, flags, host_arch)?;
 
     let version = flags
         .version
@@ -505,9 +529,9 @@ pub fn resolve_coords(
     }
 
     Ok(ResolvedCoords {
-        group,
-        name,
-        arch,
+        group: identity.group,
+        name: identity.name,
+        arch: identity.arch,
         version,
     })
 }
@@ -526,7 +550,9 @@ pin = "5.0"
 install = "/usr/local/bin/tlsproxy"
 "#;
 
-    fn p() -> PathBuf { PathBuf::from("/proj/binstore.toml") }
+    fn p() -> PathBuf {
+        PathBuf::from("/proj/binstore.toml")
+    }
 
     #[test]
     fn parses_a_single_artifact_with_defaults() {
@@ -537,7 +563,10 @@ install = "/usr/local/bin/tlsproxy"
         assert_eq!(a.group, "tools");
         assert_eq!(a.name.as_deref(), Some("tlsproxy"));
         assert_eq!(a.suffix, "", "suffix defaults to empty, never a version");
-        assert!(a.version.is_none(), "version is absent from this manifest and nothing infers it");
+        assert!(
+            a.version.is_none(),
+            "version is absent from this manifest and nothing infers it"
+        );
     }
 
     #[test]
@@ -602,8 +631,14 @@ name = "b"
         let m = parse(text, &p()).unwrap();
         let err = m.select(None).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("--name"), "must say how to disambiguate: {msg}");
-        assert!(msg.contains('a') && msg.contains('b'), "must list choices: {msg}");
+        assert!(
+            msg.contains("--name"),
+            "must say how to disambiguate: {msg}"
+        );
+        assert!(
+            msg.contains('a') && msg.contains('b'),
+            "must list choices: {msg}"
+        );
         assert_eq!(m.select(Some("b")).unwrap().name.as_deref(), Some("b"));
     }
 
@@ -625,7 +660,9 @@ name = "b"
         assert!(discover(std::path::Path::new("/")).is_none());
     }
 
-    fn no_env(_: &str) -> Option<String> { None }
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
 
     fn creds_file() -> CredentialsFile {
         toml::from_str(
@@ -665,7 +702,10 @@ read_token = "other-tok"
     #[test]
     fn tls_skip_verify_survives_a_credentials_file_match() {
         let c = credentials_from_file(&creds_file(), "https://binstore.internal:8080").unwrap();
-        assert!(c.tls_skip_verify, "the store entry set tls_skip_verify = true");
+        assert!(
+            c.tls_skip_verify,
+            "the store entry set tls_skip_verify = true"
+        );
 
         let other = credentials_from_file(&creds_file(), "https://other:9000").unwrap();
         assert!(
@@ -736,7 +776,10 @@ read_token = "other-tok"
         };
         let err = resolve_credentials("https://attacker.example.com", &s).unwrap_err();
         let msg = err.to_string();
-        assert!(!msg.contains("ci-token") && !msg.contains("ci-password"), "{msg}");
+        assert!(
+            !msg.contains("ci-token") && !msg.contains("ci-password"),
+            "{msg}"
+        );
         assert!(
             msg.contains("BINSTORE_ENDPOINT"),
             "the fix is to name the endpoint; say so: {msg}"
@@ -758,7 +801,8 @@ read_token = "other-tok"
         };
         let err = resolve_credentials("https://attacker.example.com", &s).unwrap_err();
         assert!(
-            err.to_string().contains("BINSTORE_ENDPOINT is https://ci.internal:8080"),
+            err.to_string()
+                .contains("BINSTORE_ENDPOINT is https://ci.internal:8080"),
             "say which endpoint the environment is bound to: {err}"
         );
 
@@ -777,14 +821,19 @@ read_token = "other-tok"
                 "BINSTORE_TLS_SKIP_VERIFY" => Some(val.to_string()),
                 _ => None,
             };
-            credentials_from_env(&env, "https://x").unwrap().tls_skip_verify
+            credentials_from_env(&env, "https://x")
+                .unwrap()
+                .tls_skip_verify
         };
         assert!(with("1"));
         assert!(with("true"));
         assert!(with("TRUE"), "the flag must be case-insensitive");
         assert!(with("True"));
         assert!(!with("0"));
-        assert!(!with("yes"), "only 1/true are accepted, not other truthy-looking words");
+        assert!(
+            !with("yes"),
+            "only 1/true are accepted, not other truthy-looking words"
+        );
         assert!(!with(""));
 
         let no_var = |k: &str| match k {
@@ -793,7 +842,9 @@ read_token = "other-tok"
             _ => None,
         };
         assert!(
-            !credentials_from_env(&no_var, "https://x").unwrap().tls_skip_verify,
+            !credentials_from_env(&no_var, "https://x")
+                .unwrap()
+                .tls_skip_verify,
             "unset must not silently disable certificate checking"
         );
     }
@@ -976,7 +1027,12 @@ admin_user = "admin"
     }
 
     fn no_flags() -> CoordFlags {
-        CoordFlags { group: None, name: None, arch: None, version: None }
+        CoordFlags {
+            group: None,
+            name: None,
+            arch: None,
+            version: None,
+        }
     }
 
     #[test]
@@ -994,7 +1050,10 @@ admin_user = "admin"
     fn a_flag_beats_the_manifest() {
         let mut e = entry();
         e.version = Some("9.9.9".into());
-        let flags = CoordFlags { version: Some("7.0.0".into()), ..no_flags() };
+        let flags = CoordFlags {
+            version: Some("7.0.0".into()),
+            ..no_flags()
+        };
         let r = resolve_coords(&e, &flags, "amd64").unwrap();
         assert_eq!(r.version, "7.0.0");
     }
@@ -1003,7 +1062,9 @@ admin_user = "admin"
     fn a_prerelease_version_is_refused_not_stripped() {
         let mut e = entry();
         e.version = Some("1.0.0-rc.1".into());
-        let err = resolve_coords(&e, &no_flags(), "amd64").unwrap_err().to_string();
+        let err = resolve_coords(&e, &no_flags(), "amd64")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("1.0.0-rc.1"), "{err}");
         assert!(err.contains("--version"), "must say how to proceed: {err}");
         assert!(
@@ -1026,7 +1087,10 @@ build_cmd = "cargo build --release && strip target/release/tlsproxy"
 "#;
         let m = parse(text, Path::new("/repo/binstore.toml")).unwrap();
         let e = &m.artifacts[0];
-        assert_eq!(e.path.as_deref(), Some(Path::new("target/release/tlsproxy")));
+        assert_eq!(
+            e.path.as_deref(),
+            Some(Path::new("target/release/tlsproxy"))
+        );
         assert_eq!(
             e.build_cmd.as_deref(),
             Some("cargo build --release && strip target/release/tlsproxy")
@@ -1077,7 +1141,9 @@ build_cmd = "cargo build --release && strip target/release/tlsproxy"
     fn an_entry_with_no_version_anywhere_is_refused() {
         let mut e = entry();
         e.version = None;
-        let err = resolve_coords(&e, &no_flags(), "amd64").unwrap_err().to_string();
+        let err = resolve_coords(&e, &no_flags(), "amd64")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("version"), "{err}");
         assert!(err.contains("--version"), "must say how to proceed: {err}");
     }

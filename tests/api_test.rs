@@ -9,8 +9,8 @@ use binstore::api::{self, AppState};
 use binstore::auth::AuthContext;
 use binstore::config::{AuthConfig, RetentionConfig};
 use binstore::store::Store;
-use object_store::local::LocalFileSystem;
 use object_store::ObjectStore;
+use object_store::local::LocalFileSystem;
 use std::sync::Arc;
 
 const ADMIN_PASS: &str = "admin-test-pw";
@@ -31,6 +31,10 @@ async fn server() -> Server {
 /// version, so a test pushing a handful of builds against it would exercise
 /// nothing.
 async fn server_with_retention(retention: RetentionConfig) -> Server {
+    server_with_options(retention, true).await
+}
+
+async fn server_with_options(retention: RetentionConfig, default_public_download: bool) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let os: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
     let store = Store::open(os, "localtest", retention).await.unwrap();
@@ -39,10 +43,12 @@ async fn server_with_retention(retention: RetentionConfig) -> Server {
         read_token: READ_TOKEN.into(),
         admin_user: "admin".into(),
         admin_password_hash: binstore::auth::hash_password(ADMIN_PASS).unwrap(),
+        cookie_secure: false,
     };
     let state = AppState {
         store: Arc::new(store),
         auth: Arc::new(AuthContext::new(auth)),
+        default_public_download,
     };
     let app = api::router(state.clone()).merge(binstore::ui::router(state));
 
@@ -91,7 +97,11 @@ impl Server {
             .send()
             .await
             .unwrap();
-        assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "push failed: {:?}",
+            resp.status()
+        );
         resp.json().await.unwrap()
     }
 
@@ -116,7 +126,11 @@ impl Server {
             .send()
             .await
             .unwrap();
-        assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "push failed: {:?}",
+            resp.status()
+        );
         resp.json().await.unwrap()
     }
 
@@ -149,19 +163,18 @@ impl Server {
             .send()
             .await
             .unwrap();
-        assert!(resp.status().is_success(), "yank failed: {:?}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "yank failed: {:?}",
+            resp.status()
+        );
     }
 }
 
 #[tokio::test]
 async fn unauthenticated_requests_are_rejected() {
     let s = server().await;
-    let resp = s
-        .http
-        .get(s.url("/api/v1/artifacts"))
-        .send()
-        .await
-        .unwrap();
+    let resp = s.http.get(s.url("/api/v1/artifacts")).send().await.unwrap();
     assert_eq!(resp.status(), 401);
     assert!(
         resp.headers().contains_key("www-authenticate"),
@@ -289,7 +302,10 @@ async fn unresolvable_pin_returns_404_with_a_readable_message() {
     let msg = body["error"].as_str().unwrap();
     // Regression: this used to leak Rust's Debug formatting as `Pin([9, 9, 9])`.
     assert!(msg.contains("9.9.9"), "message should show the pin: {msg}");
-    assert!(!msg.contains("Pin("), "message leaks debug formatting: {msg}");
+    assert!(
+        !msg.contains("Pin("),
+        "message leaks debug formatting: {msg}"
+    );
 }
 
 #[tokio::test]
@@ -349,9 +365,18 @@ async fn selector_route_narrows_by_pin_and_orders_numerically() {
         vec!["5.1.0.1", "5.0.10.1", "5.0.9.1"],
         "5.0.10 must sort above 5.0.9 — lexicographic order would invert these"
     );
-    assert_eq!(ids("/api/v1/artifacts/tools/tlsproxy/5.0").await, vec!["5.0.10.1", "5.0.9.1"]);
-    assert_eq!(ids("/api/v1/artifacts/tools/tlsproxy/5.0.9").await, vec!["5.0.9.1"]);
-    assert_eq!(ids("/api/v1/artifacts/tools/tlsproxy/6").await, vec!["6.0.0.1"]);
+    assert_eq!(
+        ids("/api/v1/artifacts/tools/tlsproxy/5.0").await,
+        vec!["5.0.10.1", "5.0.9.1"]
+    );
+    assert_eq!(
+        ids("/api/v1/artifacts/tools/tlsproxy/5.0.9").await,
+        vec!["5.0.9.1"]
+    );
+    assert_eq!(
+        ids("/api/v1/artifacts/tools/tlsproxy/6").await,
+        vec!["6.0.0.1"]
+    );
 }
 
 #[tokio::test]
@@ -360,7 +385,10 @@ async fn selector_route_still_accepts_an_arch() {
     s.push("5.0.1", "x").await;
     // A non-numeric third segment means arch, not pin.
     let builds: Vec<serde_json::Value> = s
-        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/amd64")
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/amd64",
+        )
         .send()
         .await
         .unwrap()
@@ -376,7 +404,10 @@ async fn latest_serves_the_binary_named_after_the_artifact() {
     s.push("5.0.1", "the-binary").await;
 
     let resp = s
-        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest")
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest",
+        )
         .send()
         .await
         .unwrap();
@@ -392,12 +423,102 @@ async fn latest_serves_the_binary_named_after_the_artifact() {
     // The arch-less, pin-less form takes the newest of anything.
     s.push("5.0.2", "newer").await;
     let any = s
-        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/latest")
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/latest",
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(any.headers()["x-binstore-version"], "5.0.2");
     assert_eq!(any.text().await.unwrap(), "newer");
+}
+
+#[tokio::test]
+async fn public_latest_uses_md5_for_a_304_change_check() {
+    let s = server().await;
+    s.push("5.0.1", "public-binary").await;
+
+    // Deliberately no bearer/basic auth: this endpoint is for minimal restart scripts.
+    let first = s
+        .http
+        .get(s.url("/public/tools/tlsproxy/latest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(
+        first.headers()["content-disposition"],
+        r#"attachment; filename="tlsproxy""#
+    );
+    let md5 = first.headers()["md5"].to_str().unwrap().to_string();
+    assert_eq!(md5.len(), 32);
+    assert_eq!(first.text().await.unwrap(), "public-binary");
+
+    let unchanged = s
+        .http
+        .get(s.url("/public/tools/tlsproxy/latest"))
+        .header("md5", &md5)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unchanged.status(), 304);
+    assert_eq!(unchanged.headers()["md5"], md5);
+    assert!(unchanged.bytes().await.unwrap().is_empty());
+
+    let changed = s
+        .http
+        .get(s.url("/public/tools/tlsproxy/latest"))
+        .header("md5", "00000000000000000000000000000000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), 200);
+    assert_eq!(changed.text().await.unwrap(), "public-binary");
+
+    s.push_at("tools", "tlsproxy", "arm64", "5.0.1", "arm-binary")
+        .await;
+    let ambiguous = s
+        .http
+        .get(s.url("/public/tools/tlsproxy/latest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous.status(), 400);
+
+    let arm = s
+        .http
+        .get(s.url("/public/tools/tlsproxy/latest"))
+        .header("arch", "arm64")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arm.status(), 200);
+    assert_eq!(arm.text().await.unwrap(), "arm-binary");
+
+    // Query parameters are visible in logs and links, so when both are given
+    // they deliberately win over a stale/default header.
+    let query_wins = s
+        .http
+        .get(s.url("/public/tools/tlsproxy/latest?arch=amd64"))
+        .header("arch", "arm64")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query_wins.text().await.unwrap(), "public-binary");
+}
+
+#[tokio::test]
+async fn public_download_can_be_disabled_by_server_config() {
+    let s = server_with_options(RetentionConfig::default(), false).await;
+    s.push("5.0.1", "private").await;
+    let resp = s
+        .http
+        .get(s.url("/public/tools/tlsproxy/latest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
 }
 
 #[tokio::test]
@@ -415,7 +536,10 @@ async fn latest_never_serves_a_yanked_build() {
     .unwrap();
 
     let resp = s
-        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest")
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest",
+        )
         .send()
         .await
         .unwrap();
@@ -439,7 +563,10 @@ async fn latest_refuses_to_guess_between_arches() {
     .unwrap();
 
     let ambiguous = s
-        .reader(reqwest::Method::GET, "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest")
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/artifacts/tools/tlsproxy/5.0.1/latest",
+        )
         .send()
         .await
         .unwrap();
@@ -473,7 +600,8 @@ async fn download_honours_byte_ranges() {
     let full = s.reader(reqwest::Method::GET, url).send().await.unwrap();
     assert_eq!(full.status(), 200);
     assert_eq!(
-        full.headers()["accept-ranges"], "bytes",
+        full.headers()["accept-ranges"],
+        "bytes",
         "range support must be advertised even on full responses"
     );
 
@@ -546,12 +674,7 @@ async fn unsatisfiable_range_returns_416_with_the_real_length() {
 async fn ranges_reassemble_into_the_original_bytes() {
     let s = server().await;
     // Larger than one chunk, to exercise real streaming rather than a single buffer.
-    let body: &'static str = Box::leak(
-        std::iter::repeat("0123456789abcdef")
-            .take(4096)
-            .collect::<String>()
-            .into_boxed_str(),
-    );
+    let body: &'static str = Box::leak("0123456789abcdef".repeat(4096).into_boxed_str());
     s.push("5.0.1", body).await;
     let url = "/api/v1/download/tools/tlsproxy/amd64/5.0.1/1";
     let total = body.len() as u64;
@@ -593,7 +716,11 @@ async fn malformed_and_multi_ranges_fall_back_to_the_whole_object() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200, "Range: {header} should serve the whole object");
+        assert_eq!(
+            resp.status(),
+            200,
+            "Range: {header} should serve the whole object"
+        );
         assert_eq!(resp.text().await.unwrap().len(), 26);
     }
 }
@@ -711,7 +838,15 @@ async fn ui_requires_a_session_and_enforces_csrf() {
         .unwrap();
     assert_eq!(ok.status(), 303);
 
-    let page = s.http.get(s.url("/")).send().await.unwrap().text().await.unwrap();
+    let page = s
+        .http
+        .get(s.url("/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(page.contains("tlsproxy"));
     let csrf = page
         .split(r#"name="csrf" value=""#)
@@ -834,14 +969,18 @@ async fn index_lists_one_row_per_artifact_not_per_arch() {
 async fn index_filters_by_query() {
     let s = server().await;
     s.push_at("tools", "tlsproxy", "amd64", "5.0.1", "a").await;
-    s.push_at("tools", "otherthing", "amd64", "1.0.0", "b").await;
+    s.push_at("tools", "otherthing", "amd64", "1.0.0", "b")
+        .await;
 
     let all = s.ui_get("/").await;
     assert!(all.contains("tlsproxy") && all.contains("otherthing"));
 
     let filtered = s.ui_get("/?q=tlsp").await;
     assert!(filtered.contains("tlsproxy"));
-    assert!(!filtered.contains("otherthing"), "q must exclude non-matches");
+    assert!(
+        !filtered.contains("otherthing"),
+        "q must exclude non-matches"
+    );
 }
 
 #[tokio::test]
@@ -850,8 +989,14 @@ async fn sizes_are_human_readable_not_raw_bytes() {
     let big = vec![0u8; 1_500_000];
     s.push_at("tools", "tlsproxy", "amd64", "5.0.1", big).await;
     let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
-    assert!(html.contains("1.4 MB"), "expected a human size, got:\n{html}");
-    assert!(!html.contains("1500000"), "raw byte counts are not for reading");
+    assert!(
+        html.contains("1.4 MB"),
+        "expected a human size, got:\n{html}"
+    );
+    assert!(
+        !html.contains("1500000"),
+        "raw byte counts are not for reading"
+    );
 }
 
 #[tokio::test]
@@ -863,7 +1008,10 @@ async fn artifact_page_lists_every_version_not_just_the_newest() {
 
     let html = s.ui_get("/a/tools/tlsproxy").await;
     for v in ["5.0.0", "5.0.1", "5.0.2"] {
-        assert!(html.contains(v), "older versions must be reachable; missing {v}");
+        assert!(
+            html.contains(v),
+            "older versions must be reachable; missing {v}"
+        );
     }
 }
 
@@ -879,7 +1027,10 @@ async fn the_serving_build_is_marked_and_a_yanked_one_never_is() {
     // Split on the literal opening of a classed row rather than bare "<tr":
     // the page's own <style> block spells out `tr.is-live`/`tr.is-dead` as CSS
     // selectors, so a plain "<tr" split would count that text as a row too.
-    let live_rows: Vec<&str> = html.split(r#"<tr class="#).filter(|r| r.starts_with("\"is-live")).collect();
+    let live_rows: Vec<&str> = html
+        .split(r#"<tr class="#)
+        .filter(|r| r.starts_with("\"is-live"))
+        .collect();
     assert_eq!(live_rows.len(), 1, "exactly one build serves a pin");
     assert!(
         live_rows[0].contains("5.0.1.1"),
@@ -887,7 +1038,10 @@ async fn the_serving_build_is_marked_and_a_yanked_one_never_is() {
         live_rows[0]
     );
 
-    let dead_rows: Vec<&str> = html.split(r#"<tr class="#).filter(|r| r.starts_with("\"is-dead")).collect();
+    let dead_rows: Vec<&str> = html
+        .split(r#"<tr class="#)
+        .filter(|r| r.starts_with("\"is-dead"))
+        .collect();
     assert_eq!(dead_rows.len(), 1);
     assert!(dead_rows[0].contains("5.0.1.2"));
 }
@@ -897,8 +1051,14 @@ async fn a_build_page_offers_a_copyable_install_command() {
     let s = server().await;
     s.push("5.0.1", "x").await;
     let html = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
-    assert!(html.contains("data-copy="), "copy buttons are the point of the page");
-    assert!(html.contains("binstore get"), "the command must be ready to paste");
+    assert!(
+        html.contains("data-copy="),
+        "copy buttons are the point of the page"
+    );
+    assert!(
+        html.contains("binstore get"),
+        "the command must be ready to paste"
+    );
 }
 
 /// The index's serving cell for one arch: from that arch's chip to the end of
@@ -930,12 +1090,18 @@ async fn index_serving_cell_pairs_each_arch_with_its_own_build() {
     let amd = index_serving_cell(&html, "amd64");
     let arm = index_serving_cell(&html, "arm64");
 
-    assert!(amd.contains("5.0.1.1"), "amd64's cell must name its own build: {amd}");
+    assert!(
+        amd.contains("5.0.1.1"),
+        "amd64's cell must name its own build: {amd}"
+    );
     assert!(
         !amd.contains("5.0.2.1"),
         "amd64's cell must not carry arm64's build: {amd}"
     );
-    assert!(arm.contains("5.0.2.1"), "arm64's cell must name its own build: {arm}");
+    assert!(
+        arm.contains("5.0.2.1"),
+        "arm64's cell must name its own build: {arm}"
+    );
     assert!(
         !arm.contains("5.0.1.1"),
         "arm64's cell must not carry amd64's build: {arm}"
@@ -971,7 +1137,10 @@ async fn a_superseded_versions_newest_build_never_claims_to_be_what_machines_pul
     let new = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
     let row = build_row(&new, "5.0.1.1");
     assert!(row.contains("serving 5.0.1"), "{row}");
-    assert!(row.contains("serving *"), "this is the arch-wide winner: {row}");
+    assert!(
+        row.contains("serving *"),
+        "this is the arch-wide winner: {row}"
+    );
     assert!(
         row.contains(r#"aria-label="what an unpinned amd64 client receives""#),
         "a coloured dot says nothing to a screen reader: {row}"
@@ -997,7 +1166,10 @@ async fn the_artifact_page_distinguishes_the_two_serving_claims() {
     assert!(old.contains("serving 5.0.0"), "{old}");
     assert!(!old.contains("serving *"), "5.0.1 supersedes it: {old}");
     let new = row_for("5.0.1");
-    assert!(new.contains("serving 5.0.1") && new.contains("serving *"), "{new}");
+    assert!(
+        new.contains("serving 5.0.1") && new.contains("serving *"),
+        "{new}"
+    );
 }
 
 /// A yanked build is what an unpinned client stops receiving, so the badge has
@@ -1018,7 +1190,10 @@ async fn yanking_the_arch_winner_moves_the_unpinned_badge_to_the_next_build() {
 
     let new = s.ui_get("/a/tools/tlsproxy/amd64/5.0.1").await;
     let row = build_row(&new, "5.0.1.1");
-    assert!(!row.contains("serving"), "a yanked build serves nothing: {row}");
+    assert!(
+        !row.contains("serving"),
+        "a yanked build serves nothing: {row}"
+    );
 }
 
 /// One `<tr>` of a build table, found by the build id it carries.
@@ -1041,6 +1216,7 @@ async fn the_prune_preview_destroys_nothing() {
     let s = server_with_retention(RetentionConfig {
         keep_per_version: 2,
         sweep_grace_secs: 3600,
+        prune_interval_secs: 3600,
     })
     .await;
 
@@ -1068,7 +1244,10 @@ async fn the_prune_preview_destroys_nothing() {
     assert!(set_protected(false).await.unwrap().status().is_success());
 
     let html = s.ui_get("/prune").await;
-    assert!(html.contains("5.0.1.1"), "the preview must name what would go:\n{html}");
+    assert!(
+        html.contains("5.0.1.1"),
+        "the preview must name what would go:\n{html}"
+    );
 
     // A GET must not have deleted anything: builds 1, 3 and 4 are all still listed.
     let after: Vec<serde_json::Value> = s
@@ -1088,4 +1267,87 @@ async fn the_prune_preview_destroys_nothing() {
         html.contains(r#"action="/ui/prune""#),
         "the preview must offer the confirm that actually prunes"
     );
+}
+
+#[tokio::test]
+async fn health_is_public_and_catalog_pages_are_bounded() {
+    let s = server().await;
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        s.push(version, version).await;
+    }
+    let health: serde_json::Value = s
+        .http
+        .get(s.url("/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert!(health["build"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(
+        s.http
+            .get(s.url("/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+
+    let first: serde_json::Value = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/catalog/groups/tools/artifacts/tlsproxy/versions?limit=2",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["items"], serde_json::json!(["3.0.0", "2.0.0"]));
+    assert_eq!(first["next_cursor"], "0000000000000002");
+    let second: serde_json::Value = s
+        .reader(
+            reqwest::Method::GET,
+            "/api/v1/catalog/groups/tools/artifacts/tlsproxy/versions?limit=2&cursor=0000000000000002",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["items"], serde_json::json!(["1.0.0"]));
+    assert!(second["next_cursor"].is_null());
+}
+
+#[tokio::test]
+async fn selector_delete_api_previews_then_rejects_a_stale_token() {
+    let s = server().await;
+    s.push("5.0.0", "one").await;
+    let plan: serde_json::Value = s
+        .admin(
+            reqwest::Method::POST,
+            "/api/v1/delete/tools/tlsproxy/amd64/5/plan",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    s.push("5.1.0", "two").await;
+    let stale = s
+        .admin(
+            reqwest::Method::POST,
+            "/api/v1/delete/tools/tlsproxy/amd64/5",
+        )
+        .json(&serde_json::json!({"token": plan["token"], "include_protected": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
 }

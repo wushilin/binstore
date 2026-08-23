@@ -45,10 +45,7 @@ pub enum GenError {
          every sidecar written for this endpoint copies it verbatim, and \
          assets/client.sh sources sidecars directly with `. \"$meta\"`"
     )]
-    ShellUnsafe {
-        field: &'static str,
-        value: String,
-    },
+    ShellUnsafe { field: &'static str, value: String },
 }
 
 /// 32 bytes from the OS RNG, hex-encoded — the same source sessions use. A
@@ -67,10 +64,14 @@ pub struct ServerOpts {
     pub path_style: bool,
     pub tls_skip_verify: bool,
     pub listen: String,
+    pub default_public_download: bool,
     pub admin_user: String,
     pub admin_password: String,
+    pub cookie_secure: bool,
+    pub slatedb_poll_interval_secs: u64,
     pub keep_per_version: usize,
     pub sweep_grace_secs: u64,
+    pub prune_interval_secs: u64,
 }
 
 pub struct ClientOpts {
@@ -125,11 +126,12 @@ pub fn server_config(o: &ServerOpts) -> Result<String, GenError> {
          # Exactly one server may run against a prefix — SlateDB is single-writer.\n\
          \n[store]\nendpoint = {endpoint}\nbucket = {bucket}\nprefix = {prefix}\n\
          access_key = {ak}\nsecret_key = {sk}\nregion = {region}\n\
-         path_style = {path_style}\ntls_skip_verify = {tls}\n\
-         \n[server]\nlisten = {listen}\n\
+         path_style = {path_style}\ntls_skip_verify = {tls}\nslatedb_poll_interval_secs = {poll}\n\
+         \n[server]\nlisten = {listen}\ndefault_public_download = {public_download}\n\
          \n[auth]\n# Machines present this, read-only.\nread_token = {token}\n\
-         admin_user = {admin_user}\nadmin_password_hash = {hash}\n\
-         \n[retention]\nkeep_per_version = {keep}\nsweep_grace_secs = {grace}\n",
+         admin_user = {admin_user}\nadmin_password_hash = {hash}\ncookie_secure = {cookie_secure}\n\
+         \n[retention]\nkeep_per_version = {keep}\nsweep_grace_secs = {grace}\n\
+         prune_interval_secs = {prune_interval}\n",
         endpoint = q(&o.endpoint),
         bucket = q(&o.bucket),
         prefix = q(&o.prefix),
@@ -138,12 +140,16 @@ pub fn server_config(o: &ServerOpts) -> Result<String, GenError> {
         region = q(&o.region),
         path_style = o.path_style,
         tls = o.tls_skip_verify,
+        poll = o.slatedb_poll_interval_secs,
         listen = q(&o.listen),
+        public_download = o.default_public_download,
         token = q(&random_token()),
         admin_user = q(&o.admin_user),
         hash = q(&hash),
+        cookie_secure = o.cookie_secure,
         keep = o.keep_per_version,
         grace = o.sweep_grace_secs,
+        prune_interval = o.prune_interval_secs,
     ))
 }
 
@@ -266,6 +272,7 @@ pub fn project_manifest(o: &ManifestOpts) -> Result<String, GenError> {
 }
 
 /// Write a file that must not already exist. `secret` files are owner-only.
+#[allow(clippy::needless_return)]
 pub fn write_new(path: &Path, body: &str, secret: bool) -> Result<(), GenError> {
     if path.exists() {
         return Err(GenError::Exists(path.into()));
@@ -274,10 +281,10 @@ pub fn write_new(path: &Path, body: &str, secret: bool) -> Result<(), GenError> 
         path: path.into(),
         source,
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(io)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(io)?;
     }
 
     #[cfg(unix)]
@@ -319,18 +326,25 @@ mod tests {
             path_style: true,
             tls_skip_verify: false,
             listen: "0.0.0.0:8080".into(),
+            default_public_download: true,
             admin_user: "admin".into(),
             admin_password: "s3cret".into(),
+            cookie_secure: true,
+            slatedb_poll_interval_secs: 60,
             keep_per_version: 20,
             sweep_grace_secs: 3600,
+            prune_interval_secs: 3600,
         };
         let text = server_config(&o).unwrap();
         // The point of generating it is that it loads without hand-editing.
         let parsed: crate::config::ServerConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.store.bucket, "binarystore");
+        assert!(parsed.server.default_public_download);
         assert_eq!(parsed.store.prefix, "prod");
         assert_eq!(parsed.server.listen, "0.0.0.0:8080");
         assert_eq!(parsed.retention.keep_per_version, 20);
+        assert_eq!(parsed.store.slatedb_poll_interval_secs, 60);
+        assert!(parsed.auth.cookie_secure);
 
         assert!(
             !text.contains("s3cret"),
@@ -457,10 +471,14 @@ mod tests {
             path_style: true,
             tls_skip_verify: false,
             listen: "0.0.0.0:8080".into(),
+            default_public_download: true,
             admin_user: "admin".into(),
             admin_password: "hunter2".into(),
+            cookie_secure: true,
+            slatedb_poll_interval_secs: 60,
             keep_per_version: 20,
             sweep_grace_secs: 3600,
+            prune_interval_secs: 3600,
         };
         let result: Result<String, GenError> = server_config(&o);
         assert!(result.is_ok());
@@ -487,10 +505,14 @@ mod tests {
             path_style: true,
             tls_skip_verify: false,
             listen: "0.0.0.0:8080".into(),
+            default_public_download: true,
             admin_user: "admin".into(),
             admin_password: "hunter2".into(),
+            cookie_secure: true,
+            slatedb_poll_interval_secs: 60,
             keep_per_version: 20,
             sweep_grace_secs: 3600,
+            prune_interval_secs: 3600,
         };
         let text = server_config(&o).unwrap();
         let parsed: crate::config::ServerConfig = toml::from_str(&text).unwrap();
@@ -704,7 +726,13 @@ mod tests {
             })
             .unwrap_err();
             assert!(
-                matches!(err, GenError::ShellUnsafe { field: "endpoint", .. }),
+                matches!(
+                    err,
+                    GenError::ShellUnsafe {
+                        field: "endpoint",
+                        ..
+                    }
+                ),
                 "client_config accepted {endpoint:?}: {err}"
             );
 

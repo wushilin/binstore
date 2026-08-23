@@ -2,10 +2,10 @@ use super::error_page;
 use crate::api::AppState;
 use crate::auth::UiSession;
 use crate::model::{Coords, Ident, Version};
+use axum::Form;
 use axum::extract::{Multipart, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::Form;
 use std::collections::BTreeMap;
 
 #[derive(serde::Deserialize)]
@@ -27,17 +27,19 @@ fn action_coords(f: &ActionForm) -> Result<(Coords, Version), String> {
             name: Ident::new(&f.name).map_err(|e| e.to_string())?,
             arch: Ident::new(&f.arch).map_err(|e| e.to_string())?,
         },
-        f.version.parse().map_err(|e: crate::model::ParseError| e.to_string())?,
+        f.version
+            .parse()
+            .map_err(|e: crate::model::ParseError| e.to_string())?,
     ))
 }
 
 /// Every mutating UI handler starts here: the CSRF token lives in the form body,
 /// so it can only be checked after parsing.
-fn check_csrf(session: &UiSession, supplied: &str) -> Result<(), Response> {
+fn csrf_error(session: &UiSession, supplied: &str) -> Option<Response> {
     if session.csrf_ok(supplied) {
-        Ok(())
+        None
     } else {
-        Err((StatusCode::FORBIDDEN, "csrf token mismatch").into_response())
+        Some((StatusCode::FORBIDDEN, "csrf token mismatch").into_response())
     }
 }
 
@@ -46,7 +48,7 @@ pub(super) async fn ui_yank(
     State(st): State<AppState>,
     Form(f): Form<ActionForm>,
 ) -> Response {
-    if let Err(r) = check_csrf(&session, &f.csrf) {
+    if let Some(r) = csrf_error(&session, &f.csrf) {
         return r;
     }
     let (c, v) = match action_coords(&f) {
@@ -54,7 +56,9 @@ pub(super) async fn ui_yank(
         Err(e) => return error_page(&session.user, &e),
     };
     match st.store.set_yanked(&c, &v, f.seq, f.value).await {
-        Ok(_) => Redirect::to(&format!("/a/{}/{}/{}/{}", c.group, c.name, c.arch, v)).into_response(),
+        Ok(_) => {
+            Redirect::to(&format!("/a/{}/{}/{}/{}", c.group, c.name, c.arch, v)).into_response()
+        }
         Err(e) => error_page(&session.user, &e.to_string()),
     }
 }
@@ -64,7 +68,7 @@ pub(super) async fn ui_protect(
     State(st): State<AppState>,
     Form(f): Form<ActionForm>,
 ) -> Response {
-    if let Err(r) = check_csrf(&session, &f.csrf) {
+    if let Some(r) = csrf_error(&session, &f.csrf) {
         return r;
     }
     let (c, v) = match action_coords(&f) {
@@ -72,7 +76,9 @@ pub(super) async fn ui_protect(
         Err(e) => return error_page(&session.user, &e),
     };
     match st.store.set_protected(&c, &v, f.seq, f.value).await {
-        Ok(_) => Redirect::to(&format!("/a/{}/{}/{}/{}", c.group, c.name, c.arch, v)).into_response(),
+        Ok(_) => {
+            Redirect::to(&format!("/a/{}/{}/{}/{}", c.group, c.name, c.arch, v)).into_response()
+        }
         Err(e) => error_page(&session.user, &e.to_string()),
     }
 }
@@ -82,7 +88,7 @@ pub(super) async fn ui_delete(
     State(st): State<AppState>,
     Form(f): Form<ActionForm>,
 ) -> Response {
-    if let Err(r) = check_csrf(&session, &f.csrf) {
+    if let Some(r) = csrf_error(&session, &f.csrf) {
         return r;
     }
     let (c, v) = match action_coords(&f) {
@@ -90,7 +96,9 @@ pub(super) async fn ui_delete(
         Err(e) => return error_page(&session.user, &e),
     };
     match st.store.delete_build(&c, &v, f.seq).await {
-        Ok(_) => Redirect::to(&format!("/a/{}/{}/{}/{}", c.group, c.name, c.arch, v)).into_response(),
+        Ok(_) => {
+            Redirect::to(&format!("/a/{}/{}/{}/{}", c.group, c.name, c.arch, v)).into_response()
+        }
         Err(e) => error_page(&session.user, &e.to_string()),
     }
 }
@@ -123,7 +131,10 @@ pub(super) async fn ui_upload(
             continue;
         }
 
-        if let Err(r) = check_csrf(&session, fields.get("csrf").map(String::as_str).unwrap_or("")) {
+        if let Some(r) = csrf_error(
+            &session,
+            fields.get("csrf").map(String::as_str).unwrap_or(""),
+        ) {
             return r;
         }
         let get = |k: &str| fields.get(k).cloned().unwrap_or_default();
@@ -132,7 +143,10 @@ pub(super) async fn ui_upload(
             Ident::new(get("name")),
             Ident::new(get("arch")),
         ) else {
-            return error_page(&session.user, "group, name and arch must be valid identifiers");
+            return error_page(
+                &session.user,
+                "group, name and arch must be valid identifiers",
+            );
         };
         let v: Version = match get("version").parse() {
             Ok(v) => v,
@@ -140,7 +154,7 @@ pub(super) async fn ui_upload(
                 return error_page(
                     &session.user,
                     &format!("{e} — versions are exactly three numeric components, e.g. 5.0.1"),
-                )
+                );
             }
         };
         let c = Coords {
@@ -170,14 +184,18 @@ pub(super) async fn ui_prune(
     State(st): State<AppState>,
     Form(f): Form<PruneForm>,
 ) -> Response {
-    if let Err(r) = check_csrf(&session, &f.csrf) {
+    if let Some(r) = csrf_error(&session, &f.csrf) {
         return r;
     }
     let keep = st.store.retention.keep_per_version;
     if let Err(e) = st.store.prune_all(keep, false).await {
         return error_page(&session.user, &e.to_string());
     }
-    if let Err(e) = st.store.sweep(st.store.retention.sweep_grace_secs, false).await {
+    if let Err(e) = st
+        .store
+        .sweep(st.store.retention.sweep_grace_secs, false)
+        .await
+    {
         return error_page(&session.user, &e.to_string());
     }
     // Land back on the preview so the operator sees the result of what they

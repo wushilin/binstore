@@ -33,6 +33,11 @@ A single Rust binary, `binstore`, with subcommands. `binstore serve` runs the ax
 own binary and update itself, and a fresh machine needs nothing installed to bootstrap — `curl`
 suffices.
 
+Local configuration has conventional defaults: `binstore serve` reads `server.toml`, while
+`binstore client publish|pull` reads `remote.toml` and `meta.toml`. `remote.toml` supplies endpoint
+credentials; `meta.toml` supplies artifact metadata. `-s`, `-r`, and `-m` override those paths. The
+original top-level `publish` and `sync` commands remain compatible for existing automation.
+
 ```
 ┌─────────────┐  curl / CLI / browser   ┌──────────────────┐
 │ 5 servers   │ ──────────────────────► │ binstore serve   │
@@ -163,9 +168,10 @@ what `seq` provides.
 2. Stream the body, hashing SHA-256 and MD5 as it goes.
 3. If `objects/<sha256>` already exists, skip the upload entirely — an identical rebuild costs
    nothing and dedups across versions and artifacts.
-4. Allocate `seq` by incrementing `seqmax/…`. Safe without compare-and-swap because there is exactly
-   one writer.
-5. Write the metadata row.
+4. Under the server's mutation gate, promote the staged object into `objects/`.
+5. Allocate `seq` and atomically write both `seqmax/…` and the metadata row in one SlateDB batch.
+   The gate serializes concurrent HTTP handlers; SlateDB's single-writer lock alone only excludes a
+   second process. A failed upload therefore consumes no number and concurrent pushes cannot share one.
 6. Apply retention (§7.3).
 
 Response: `{seq, sha256, size, deduped}`.
@@ -207,12 +213,10 @@ Manual: `POST /api/v1/prune?keep=N&dry_run=`, and per-build delete from CLI or U
 are scanned to build the live hash set, and unreferenced objects are deleted — but *only those whose
 last-modified is older than `sweep_grace_secs` (default 3600)*.
 
-The grace period is load-bearing. An upload writes its blob before committing its row, and a 30 MB
-push takes seconds; axum serves requests concurrently, and SlateDB's single-writer constraint bounds
-DB writes, not HTTP handlers. Without the grace period, a prune landing mid-upload would see an
-unreferenced blob and delete it, leaving a row pointing at nothing. The dedup path has the same
-exposure: an upload that finds `objects/<sha>` present and skips the write races a sweep deleting it.
-No in-flight upload outlives an hour, so the window closes without locking uploads against prunes.
+Uploads stream into `staging/`, outside the sweep namespace. Promotion, metadata commit, and sweep
+share the server's mutation gate, so prune cannot observe a final object in the interval before its
+row commits. The grace period remains useful for crash remnants, abandoned staging objects, and
+operational recovery; stale objects in both namespaces are collected after it expires.
 
 Mark-and-sweep is preferred over maintained refcounts because it cannot drift out of sync, and the
 same scan powers `fsck`.
@@ -310,6 +314,10 @@ source=https://binstore.internal:8080
   pin, reads the host config for endpoint and token, resolves, and updates if warranted.
 - **`binstore list`**, **`binstore push`**, **`binstore yank`**, **`binstore protect`**,
   **`binstore prune`**, **`binstore fsck`**.
+- **`binstore client -r <remote> -m <meta> publish`** — publish using explicitly selected local
+  credential and metadata files.
+- **`binstore client -r <remote> -m <meta> pull`** — install/update all installable manifest entries;
+  behavior and exit codes are identical to `binstore sync`.
 
 `--build N` and `--previous` override the pin for deliberate movement.
 

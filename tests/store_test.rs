@@ -74,6 +74,34 @@ async fn push_assigns_increasing_sequences() {
 }
 
 #[tokio::test]
+async fn concurrent_pushes_get_distinct_linked_sequences() {
+    let f = fixture().await;
+    let pushes = (0..12).map(|i| {
+        let store = &f.store;
+        async move {
+            let body = Bytes::from(format!("concurrent-{i}"));
+            let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) });
+            store
+                .push(&coords(), v("5.0.1"), stream, "admin")
+                .await
+                .unwrap()
+                .build
+        }
+    });
+    let builds = futures::future::join_all(pushes).await;
+    let mut seqs: Vec<_> = builds.iter().map(|b| b.seq).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=12).collect::<Vec<_>>());
+
+    let stored = f.store.list_builds(&coords(), &pin("5.0.1")).await.unwrap();
+    assert_eq!(
+        stored.len(),
+        12,
+        "no concurrent metadata row may be overwritten"
+    );
+}
+
+#[tokio::test]
 async fn push_records_size_and_checksums() {
     let f = fixture().await;
     let b = push(&f.store, "5.0.1", b"hello").await;
@@ -130,6 +158,50 @@ async fn staging_is_cleaned_up_after_push() {
     let staging = object_store::path::Path::from(format!("{PREFIX}/staging"));
     let left: Vec<_> = f.os.list(Some(&staging)).collect().await;
     assert!(left.is_empty(), "staging objects must not linger");
+}
+
+#[tokio::test]
+async fn staging_is_cleaned_up_after_body_failure() {
+    let f = fixture().await;
+    let stream = futures::stream::iter([
+        Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 6 * 1024 * 1024])),
+        Err(std::io::Error::other("upload interrupted")),
+    ]);
+    let err = f
+        .store
+        .push(&coords(), v("5.0.1"), stream, "admin")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("upload interrupted"));
+
+    let staging = object_store::path::Path::from(format!("{PREFIX}/staging"));
+    let left: Vec<_> = f.os.list(Some(&staging)).collect().await;
+    assert!(left.is_empty(), "failed multipart uploads must be aborted");
+    assert!(
+        f.store
+            .list_builds(&coords(), &pin("5.0.1"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        push(&f.store, "5.0.1", b"first successful build").await.seq,
+        1,
+        "an aborted upload must not consume a sequence number"
+    );
+}
+
+#[tokio::test]
+async fn sweep_removes_abandoned_staging_objects() {
+    let f = fixture().await;
+    let abandoned = object_store::path::Path::from(format!("{PREFIX}/staging/abandoned"));
+    f.os.put(&abandoned, Bytes::from_static(b"partial").into())
+        .await
+        .unwrap();
+
+    let report = f.store.sweep(0, false).await.unwrap();
+    assert_eq!(report.deleted_staging.len(), 1);
+    assert!(f.os.head(&abandoned).await.is_err());
 }
 
 #[tokio::test]
@@ -193,6 +265,7 @@ async fn retention_keeps_newest_n_and_exempts_protected() {
     let f = fixture_with(RetentionConfig {
         keep_per_version: 3,
         sweep_grace_secs: 3600,
+        prune_interval_secs: 3600,
     })
     .await;
 
@@ -257,14 +330,19 @@ async fn regression_sequence_numbers_are_never_reused() {
     let last = push(&f.store, "5.0.1", b"c").await;
     assert_eq!(last.seq, 3);
 
-    let deleted = f.store.delete_version(&coords(), &v("5.0.1")).await.unwrap();
-    assert_eq!(deleted.len(), 3);
-    assert!(f
+    let deleted = f
         .store
-        .list_builds(&coords(), &pin("5.0.1"))
+        .delete_version(&coords(), &v("5.0.1"))
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(deleted.len(), 3);
+    assert!(
+        f.store
+            .list_builds(&coords(), &pin("5.0.1"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let after = push(&f.store, "5.0.1", b"d").await;
     assert!(
@@ -281,6 +359,7 @@ async fn regression_pruning_does_not_rewind_the_sequence() {
     let f = fixture_with(RetentionConfig {
         keep_per_version: 1,
         sweep_grace_secs: 3600,
+        prune_interval_secs: 3600,
     })
     .await;
     let mut last = 0;
@@ -403,4 +482,68 @@ async fn regression_builds_are_immutable() {
     assert!(after.yanked);
     assert_eq!(after.sha256, original.sha256);
     assert_eq!(after.seq, original.seq);
+}
+
+#[tokio::test]
+async fn selector_delete_requires_a_current_plan_and_is_atomic() {
+    let f = fixture().await;
+    push(&f.store, "5.0.1", b"one").await;
+    push(&f.store, "5.1.0", b"two").await;
+    let selector = pin("5");
+    let stale = f.store.plan_delete(&coords(), &selector).await.unwrap();
+    push(&f.store, "5.2.0", b"three").await;
+    assert!(matches!(
+        f.store
+            .execute_delete(&coords(), &selector, &stale.token, false)
+            .await,
+        Err(binstore::store::StoreError::StalePlan)
+    ));
+    assert_eq!(
+        f.store
+            .list_builds(&coords(), &selector)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let current = f.store.plan_delete(&coords(), &selector).await.unwrap();
+    let deleted = f
+        .store
+        .execute_delete(&coords(), &selector, &current.token, false)
+        .await
+        .unwrap();
+    assert_eq!(deleted.len(), 3);
+    assert!(
+        f.store
+            .list_builds(&coords(), &selector)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn selector_delete_blocks_protected_builds_without_override() {
+    let f = fixture().await;
+    let b = push(&f.store, "5.0.1", b"protected").await;
+    f.store
+        .set_protected(&coords(), &b.version, b.seq, true)
+        .await
+        .unwrap();
+    let selector = pin("5");
+    let plan = f.store.plan_delete(&coords(), &selector).await.unwrap();
+    assert_eq!(plan.protected, 1);
+    assert!(matches!(
+        f.store
+            .execute_delete(&coords(), &selector, &plan.token, false)
+            .await,
+        Err(binstore::store::StoreError::Protected(1))
+    ));
+    let deleted = f
+        .store
+        .execute_delete(&coords(), &selector, &plan.token, true)
+        .await
+        .unwrap();
+    assert_eq!(deleted.len(), 1);
 }

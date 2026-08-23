@@ -14,10 +14,10 @@
 
 use binstore::api::{self, AppState};
 use binstore::auth::AuthContext;
-use binstore::config::{AuthConfig, RetentionConfig};
+use binstore::config::{AuthConfig, RetentionConfig, Sidecar};
 use binstore::store::Store;
-use object_store::local::LocalFileSystem;
 use object_store::ObjectStore;
+use object_store::local::LocalFileSystem;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -41,10 +41,12 @@ async fn server() -> Server {
         read_token: READ_TOKEN.into(),
         admin_user: "admin".into(),
         admin_password_hash: binstore::auth::hash_password(ADMIN_PASS).unwrap(),
+        cookie_secure: false,
     };
     let state = AppState {
         store: Arc::new(store),
         auth: Arc::new(AuthContext::new(auth)),
+        default_public_download: true,
     };
     let app = api::router(state.clone()).merge(binstore::ui::router(state));
 
@@ -74,7 +76,11 @@ impl Server {
             .send()
             .await
             .unwrap();
-        assert!(resp.status().is_success(), "push failed: {:?}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "push failed: {:?}",
+            resp.status()
+        );
     }
 
     async fn yank(&self, version: &str, seq: u64) {
@@ -89,7 +95,11 @@ impl Server {
             .send()
             .await
             .unwrap();
-        assert!(resp.status().is_success(), "yank failed: {:?}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "yank failed: {:?}",
+            resp.status()
+        );
     }
 
     /// Every build the store holds for tools/tlsproxy/amd64, newest first.
@@ -107,7 +117,11 @@ impl Server {
         if resp.status() == 404 {
             return Vec::new();
         }
-        assert!(resp.status().is_success(), "list failed: {:?}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "list failed: {:?}",
+            resp.status()
+        );
         resp.json().await.unwrap()
     }
 }
@@ -176,6 +190,224 @@ fn client_config(dir: &Path, endpoint: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_remote_and_meta_configs_publish_then_pull_end_to_end() {
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.toml");
+    let meta = dir.path().join("meta.toml");
+    let payload = dir.path().join("payload");
+    let installed = dir.path().join("installed/tlsproxy");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+
+    write(
+        &remote,
+        &format!(
+            "endpoint='{endpoint}'\nread_token='{READ_TOKEN}'\n\
+             admin_user='admin'\nadmin_password='{ADMIN_PASS}'\n",
+            endpoint = s.base
+        ),
+    );
+    write(&payload, "nested client bytes");
+    write(
+        &meta,
+        &format!(
+            r#"
+endpoint = "{}"
+
+[[artifact]]
+group = "tools"
+name = "tlsproxy"
+arch = "amd64"
+version = "5.0.1"
+path = "payload"
+install = "{}"
+"#,
+            s.base,
+            installed.display()
+        ),
+    );
+
+    let publish = binstore(dir.path(), &["client", "publish", "--no-build"]);
+    assert_eq!(code(&publish), 0, "{}", stderr(&publish));
+    assert!(
+        stdout(&publish).contains("published 5.0.1.1"),
+        "{}",
+        stdout(&publish)
+    );
+
+    let pull = binstore(dir.path(), &["client", "pull"]);
+    assert_eq!(code(&pull), 10, "{}", stderr(&pull));
+    assert_eq!(
+        std::fs::read_to_string(&installed).unwrap(),
+        "nested client bytes"
+    );
+    let sidecar = Sidecar::read(&Sidecar::path_for(&installed)).unwrap();
+    assert_eq!(sidecar.source, s.base);
+    assert_eq!(sidecar.build, 1);
+}
+
+#[test]
+fn serve_uses_server_toml_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("server.toml");
+    write(&config, "this is deliberately not TOML\n");
+
+    let out = binstore(dir.path(), &["serve"]);
+    assert_eq!(code(&out), 50, "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("parsing server.toml"),
+        "the parse error must identify the default server.toml: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn help_displays_local_config_defaults_and_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = stdout(&binstore(dir.path(), &["client", "--help"]));
+    for expected in [
+        "-r, --remote <REMOTE>",
+        "[default: remote.toml]",
+        "-m, --meta <META>",
+        "[default: meta.toml]",
+    ] {
+        assert!(client.contains(expected), "missing {expected:?}: {client}");
+    }
+    assert!(
+        !client.contains("--config"),
+        "stale global config option: {client}"
+    );
+
+    let publish = stdout(&binstore(dir.path(), &["client", "publish", "--help"]));
+    assert!(
+        !publish.contains("--manifest"),
+        "nested publish must use client --meta: {publish}"
+    );
+
+    let serve = stdout(&binstore(dir.path(), &["serve", "--help"]));
+    for expected in [
+        "-s, --server-config <SERVER_CONFIG>",
+        "[default: server.toml]",
+    ] {
+        assert!(serve.contains(expected), "missing {expected:?}: {serve}");
+    }
+    assert!(
+        !serve.contains("--config"),
+        "client config leaked into serve help: {serve}"
+    );
+
+    for (command, default) in [
+        ("gen-server-config", "[default: server.toml]"),
+        ("gen-client-config", "[default: remote.toml]"),
+        ("init", "[default: meta.toml]"),
+    ] {
+        let help = stdout(&binstore(dir.path(), &[command, "--help"]));
+        assert!(help.contains(default), "missing {default:?}: {help}");
+    }
+    let gen_client = stdout(&binstore(dir.path(), &["gen-client-config", "--help"]));
+    assert!(gen_client.contains("[default: meta.toml]"), "{gen_client}");
+}
+
+#[test]
+fn gen_client_config_writes_matching_remote_and_meta_files_atomically() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let out = binstore(
+        dir.path(),
+        &[
+            "gen-client-config",
+            "--endpoint",
+            "https://binstore.example",
+            "--group",
+            "tools",
+            "--name",
+            "tlsproxy",
+            "--read-token",
+            "reader",
+            "--admin-user",
+            "admin",
+            "--admin-password",
+            "secret",
+            "--install",
+            "/usr/local/bin/tlsproxy",
+            "--pin",
+            "5",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let remote = dir.path().join("remote.toml");
+    let meta = dir.path().join("meta.toml");
+    let parsed_remote = binstore::config::ClientConfig::load(&remote).unwrap();
+    let parsed_meta = binstore::manifest::load(&meta).unwrap();
+    assert_eq!(parsed_remote.endpoint, parsed_meta.endpoint);
+    let artifact = &parsed_meta.artifacts[0];
+    assert_eq!(artifact.group, "tools");
+    assert_eq!(artifact.name.as_deref(), Some("tlsproxy"));
+    assert_eq!(artifact.pin.as_deref(), Some("5"));
+    assert_eq!(
+        std::fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&meta).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    std::fs::remove_file(&remote).unwrap();
+    let refused = binstore(
+        dir.path(),
+        &[
+            "gen-client-config",
+            "--endpoint",
+            "https://binstore.example",
+            "--group",
+            "tools",
+            "--read-token",
+            "reader",
+        ],
+    );
+    assert_eq!(code(&refused), 50);
+    assert!(
+        !remote.exists(),
+        "remote.toml must not be left behind when meta.toml exists"
+    );
+}
+
+#[test]
+fn gen_server_config_writes_parseable_owner_only_server_toml() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let out = binstore(
+        dir.path(),
+        &[
+            "gen-server-config",
+            "--endpoint",
+            "https://s3.example",
+            "--bucket",
+            "binaries",
+            "--prefix",
+            "prod",
+            "--access-key",
+            "access",
+            "--secret-key",
+            "secret",
+            "--admin-password",
+            "admin-secret",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let path = dir.path().join("server.toml");
+    let parsed = binstore::config::ServerConfig::load(&path).unwrap();
+    assert_eq!(parsed.store.bucket, "binaries");
+    assert_eq!(parsed.store.prefix, "prod");
+    assert!(!parsed.auth.read_token.is_empty());
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publish_dry_run_resolves_coordinates_and_uploads_nothing() {
     let s = server().await;
     let dir = tempfile::tempdir().unwrap();
@@ -208,7 +440,10 @@ version = "5.0.1"
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let said = stdout(&out);
     for part in ["tools/tlsproxy", "5.0.1", "amd64", "payload"] {
-        assert!(said.contains(part), "resolved coordinates must be printed: {said}");
+        assert!(
+            said.contains(part),
+            "resolved coordinates must be printed: {said}"
+        );
     }
     assert!(
         s.builds().await.is_empty(),
@@ -235,7 +470,10 @@ async fn env_credentials_need_binstore_endpoint_to_be_used() {
     let unbound = binstore_with(
         dir.path(),
         &["publish", "payload"],
-        &[("BINSTORE_ADMIN_USER", "admin"), ("BINSTORE_ADMIN_PASSWORD", ADMIN_PASS)],
+        &[
+            ("BINSTORE_ADMIN_USER", "admin"),
+            ("BINSTORE_ADMIN_PASSWORD", ADMIN_PASS),
+        ],
     );
     assert_eq!(code(&unbound), 50, "{}", stdout(&unbound));
     assert!(
@@ -258,7 +496,11 @@ async fn env_credentials_need_binstore_endpoint_to_be_used() {
         ],
     );
     assert_eq!(code(&bound), 0, "{}", stderr(&bound));
-    assert_eq!(s.builds().await.len(), 1, "naming the endpoint makes CI work");
+    assert_eq!(
+        s.builds().await.len(),
+        1,
+        "naming the endpoint makes CI work"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -284,10 +526,18 @@ async fn publish_uploads_and_names_the_build_it_created() {
         ],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(stdout(&out).contains("published 5.0.1.1"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("published 5.0.1.1"),
+        "{}",
+        stdout(&out)
+    );
 
     let builds = s.builds().await;
-    assert_eq!(builds.len(), 1, "exactly one build should exist: {builds:?}");
+    assert_eq!(
+        builds.len(),
+        1,
+        "exactly one build should exist: {builds:?}"
+    );
     assert_eq!(builds[0]["version"], "5.0.1");
     assert_eq!(builds[0]["seq"], 1);
     assert_eq!(builds[0]["size"], "real bytes".len());
@@ -418,14 +668,27 @@ async fn update_validates_the_sidecar_source_before_touching_the_binary() {
     let hostile = dir.path().join("hostile.conf");
     write(
         &hostile,
-        &format!("endpoint='{}/$(touch PWNED)'\nread_token='{READ_TOKEN}'\n", s.base),
+        &format!(
+            "endpoint='{}/$(touch PWNED)'\nread_token='{READ_TOKEN}'\n",
+            s.base
+        ),
     );
 
     let out = binstore(
         dir.path(),
-        &["--config", &hostile.display().to_string(), "update", &installed.display().to_string()],
+        &[
+            "--config",
+            &hostile.display().to_string(),
+            "update",
+            &installed.display().to_string(),
+        ],
     );
-    assert_eq!(code(&out), 50, "a local refusal, not a network round trip: {}", stdout(&out));
+    assert_eq!(
+        code(&out),
+        50,
+        "a local refusal, not a network round trip: {}",
+        stdout(&out)
+    );
     assert!(
         stderr(&out).contains("source"),
         "the error must name the field it refused: {}",
@@ -515,7 +778,10 @@ async fn an_unreadable_config_is_reported_not_treated_as_absent() {
     write(&dir.path().join("payload"), "some bytes");
 
     let conf = dir.path().join("unreadable.conf");
-    write(&conf, &format!("endpoint='{}'\nread_token='{READ_TOKEN}'\n", s.base));
+    write(
+        &conf,
+        &format!("endpoint='{}'\nread_token='{READ_TOKEN}'\n", s.base),
+    );
     std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o000)).unwrap();
     // root can read anything, so the premise of this test does not hold there.
     if std::fs::read_to_string(&conf).is_ok() {
@@ -524,7 +790,12 @@ async fn an_unreadable_config_is_reported_not_treated_as_absent() {
 
     let out = binstore(
         dir.path(),
-        &["--config", &conf.display().to_string(), "publish", "payload"],
+        &[
+            "--config",
+            &conf.display().to_string(),
+            "publish",
+            "payload",
+        ],
     );
     assert_eq!(code(&out), 50, "{}", stdout(&out));
     let err = stderr(&out);
@@ -836,7 +1107,10 @@ async fn the_missing_path_check_runs_before_credentials_are_resolved() {
     let out = binstore(dir.path(), &["publish"]);
     assert_eq!(code(&out), 50, "{}", stdout(&out));
     let err = stderr(&out);
-    assert!(err.contains("build/tlsproxy"), "must name the missing path: {err}");
+    assert!(
+        err.contains("build/tlsproxy"),
+        "must name the missing path: {err}"
+    );
     assert!(
         !err.contains("no credentials for"),
         "the existence check must run first, not fall through to credential resolution: {err}"
@@ -868,9 +1142,137 @@ async fn sync_never_runs_build_cmd() {
         &["--config", &client_config(dir.path(), &s.base), "sync"],
     );
     assert_eq!(code(&out), 10, "{}", stderr(&out));
-    assert_eq!(std::fs::read_to_string(&installed).unwrap(), "installed bytes");
+    assert_eq!(
+        std::fs::read_to_string(&installed).unwrap(),
+        "installed bytes"
+    );
     assert!(
         !dir.path().join("SENTINEL").exists(),
         "a committed build_cmd must never execute on the pull side"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_probe_accepts_name_and_three_component_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe-bin");
+    write(&probe, "#!/bin/sh\necho 'probe-bin 7.4.2'\n");
+    let mut permissions = std::fs::metadata(&probe).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&probe, permissions).unwrap();
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\narch = \"amd64\"\nversion = \"probe\"\npath = \"probe-bin\"\n",
+            s.base
+        ),
+    );
+    let out = binstore(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "--no-build",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("published 7.4.2.1"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_without_version_reuses_remote_latest_semantic_version() {
+    let s = server().await;
+    s.push("5.4.6", "old").await;
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("payload"), "new");
+    write(
+        &dir.path().join("binstore.toml"),
+        &format!(
+            "endpoint = \"{}\"\n\n[[artifact]]\ngroup = \"tools\"\nname = \"tlsproxy\"\narch = \"amd64\"\npath = \"payload\"\n",
+            s.base
+        ),
+    );
+    let out = binstore(
+        dir.path(),
+        &[
+            "--config",
+            &client_config(dir.path(), &s.base),
+            "publish",
+            "--no-build",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("published 5.4.6.2"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_client_discovers_and_deletes_a_version_series() {
+    let s = server().await;
+    s.push("5.0.0", "one").await;
+    s.push("5.1.0", "two").await;
+    s.push("6.0.0", "keep").await;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("remote.toml"),
+        &format!(
+            "endpoint='{}'\nread_token='{READ_TOKEN}'\nadmin_user='admin'\nadmin_password='{ADMIN_PASS}'\n",
+            s.base
+        ),
+    );
+
+    let listed = binstore(
+        dir.path(),
+        &[
+            "client",
+            "list",
+            "versions",
+            "--group",
+            "tools",
+            "--artifact",
+            "tlsproxy",
+            "--arch",
+            "amd64",
+            "--limit",
+            "2",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    assert!(stdout(&listed).contains("6.0.0"));
+    assert!(stdout(&listed).contains("5.1.0"));
+    assert!(stdout(&listed).contains("next_cursor"));
+
+    let deleted = binstore(
+        dir.path(),
+        &[
+            "client",
+            "delete",
+            "--group",
+            "tools",
+            "--artifact",
+            "tlsproxy",
+            "--arch",
+            "amd64",
+            "--version",
+            "5",
+            "--yes",
+        ],
+    );
+    assert_eq!(code(&deleted), 0, "{}", stderr(&deleted));
+    assert!(stdout(&deleted).contains("deleted 2 build(s)"));
+    let builds = s.builds().await;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0]["version"], "6.0.0");
 }

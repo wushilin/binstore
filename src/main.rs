@@ -10,13 +10,14 @@ use binstore::config::{ClientConfig, ServerConfig, Sidecar};
 use binstore::manifest::{self, ArtifactEntry, CoordFlags, Credentials, Manifest};
 use binstore::model::{Coords, Ident, Pin, Version};
 use binstore::store::Store;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "binstore", version, about = "Self-hosted binary store")]
+#[command(name = "binstore", version, long_version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BINSTORE_BUILD_ID"), ")"), about = "Self-hosted binary store")]
 struct Cli {
     /// Client config (endpoint and credentials). Defaults to
     /// /etc/binstore/config, which is also the last credential tier.
@@ -24,7 +25,7 @@ struct Cli {
     /// Optional rather than defaulted so the machine-wide file can stay the
     /// tier the spec describes: consulted last, after the per-user credentials
     /// file, unless the operator named it explicitly.
-    #[arg(long, global = true)]
+    #[arg(long)]
     config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -33,13 +34,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run manifest-driven client operations with explicit local config files.
+    Client {
+        /// Remote endpoint and credentials config.
+        #[arg(short = 'r', long = "remote", default_value = "remote.toml")]
+        remote: PathBuf,
+        /// Local artifact metadata manifest.
+        #[arg(short = 'm', long = "meta", default_value = "meta.toml")]
+        meta: PathBuf,
+        #[command(subcommand)]
+        command: ClientCommand,
+    },
+    #[command(hide = true)]
+    Catalog(CatalogArgs),
+    #[command(hide = true)]
+    DeleteSelector(DeleteArgs),
     /// Run the server.
     Serve {
-        /// Server config. Deliberately not `binstore.toml`: that name is the
-        /// project manifest, a different schema entirely, so sharing it made
-        /// `binstore init` followed by `binstore serve` fail with
-        /// "missing field `store`". Matches `gen-server-config --out`.
-        #[arg(long, default_value = "binstore-server.toml")]
+        /// Local server config. Matches `gen-server-config --out`.
+        #[arg(long, short = 's', default_value = "server.toml")]
         server_config: PathBuf,
     },
     /// Generate an argon2 hash for `admin_password_hash`.
@@ -131,24 +144,8 @@ enum Command {
     Fsck,
     /// Publish a build using binstore.toml's `path` and `build_cmd`.
     Publish {
-        /// Binary to publish. Given explicitly, no build is run and the
-        /// manifest's `path` is ignored.
-        file: Option<PathBuf>,
-        /// Which [[artifact]] to publish, when the manifest declares several.
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        group: Option<String>,
-        #[arg(long)]
-        version: Option<String>,
-        #[arg(long)]
-        arch: Option<String>,
-        /// Publish what is already built, without running build_cmd.
-        #[arg(long)]
-        no_build: bool,
-        /// Resolve and print, build nothing, upload nothing.
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        args: PublishArgs,
         /// Manifest path; by default binstore.toml is found by walking up.
         #[arg(long)]
         manifest: Option<PathBuf>,
@@ -163,7 +160,7 @@ enum Command {
     },
     /// Write a server config, minting a read token and hashing the admin password.
     GenServerConfig {
-        #[arg(long, default_value = "binstore-server.toml")]
+        #[arg(long, default_value = "server.toml")]
         out: PathBuf,
         #[arg(long)]
         endpoint: String,
@@ -186,21 +183,49 @@ enum Command {
         tls_skip_verify: bool,
         #[arg(long, default_value = "0.0.0.0:8080")]
         listen: String,
+        /// Expose /public/{group}/{artifact}/latest without authentication.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        default_public_download: bool,
         #[arg(long, default_value = "admin")]
         admin_user: String,
         #[arg(long)]
         admin_password: String,
+        /// Mark browser sessions Secure. Set false only for a plain-HTTP UI.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        cookie_secure: bool,
+        /// SlateDB manifest/compaction polling cadence. The default suits this single-instance store.
+        #[arg(long, default_value_t = 60)]
+        slatedb_poll_interval_secs: u64,
         #[arg(long, default_value_t = 20)]
         keep_per_version: usize,
         #[arg(long, default_value_t = 3600)]
         sweep_grace_secs: u64,
+        /// Periodic retention/sweep interval in seconds; 0 disables it.
+        #[arg(long, default_value_t = 3600)]
+        prune_interval_secs: u64,
     },
-    /// Write a machine client config.
+    /// Write remote.toml credentials and a matching meta.toml manifest.
     GenClientConfig {
-        #[arg(long, default_value = "/etc/binstore/config")]
-        out: PathBuf,
+        /// Credentials output. --out remains as a compatibility alias.
+        #[arg(long, visible_alias = "out", default_value = "remote.toml")]
+        remote_out: PathBuf,
+        /// Artifact metadata output.
+        #[arg(long, default_value = "meta.toml")]
+        meta_out: PathBuf,
         #[arg(long)]
         endpoint: String,
+        /// Artifact group written to meta.toml.
+        #[arg(long)]
+        group: String,
+        /// Artifact name; defaults to the current directory name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Pull destination written to meta.toml.
+        #[arg(long)]
+        install: Option<String>,
+        /// Pull pin written to meta.toml.
+        #[arg(long)]
+        pin: Option<String>,
         #[arg(long)]
         read_token: String,
         #[arg(long)]
@@ -228,7 +253,7 @@ enum Command {
     /// Write a project manifest; `name` is prefilled from the current
     /// directory's name unless --name overrides it.
     Init {
-        #[arg(long, default_value = "binstore.toml")]
+        #[arg(long, default_value = "meta.toml")]
         out: PathBuf,
         #[arg(long)]
         endpoint: String,
@@ -241,6 +266,113 @@ enum Command {
         #[arg(long)]
         pin: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ClientCommand {
+    /// Build and upload the artifact selected from the metadata manifest.
+    Publish(PublishArgs),
+    /// Install or update every installable artifact in the metadata manifest.
+    Pull {
+        /// Report what would change without touching any file.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Discover groups, artifacts, versions, and builds.
+    List(CatalogArgs),
+    /// Preview and delete all builds selected by a 1-4 component version prefix.
+    Delete(DeleteArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Table,
+    Json,
+}
+
+#[derive(Args)]
+struct CatalogArgs {
+    #[command(subcommand)]
+    command: CatalogCommand,
+    /// Maximum rows returned by this page (1-500).
+    #[arg(long, default_value_t = 50, global = true)]
+    limit: usize,
+    /// Continue from a previous page's next_cursor.
+    #[arg(long, global = true)]
+    cursor: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table, global = true)]
+    format: OutputFormat,
+}
+
+#[derive(Subcommand)]
+enum CatalogCommand {
+    Groups,
+    Artifacts {
+        #[arg(long)]
+        group: String,
+    },
+    Versions {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        artifact: String,
+        #[arg(long)]
+        arch: Option<String>,
+    },
+    Builds {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        artifact: String,
+        #[arg(long)]
+        arch: String,
+        #[arg(long, default_value = "")]
+        version: String,
+    },
+}
+
+#[derive(Args)]
+struct DeleteArgs {
+    #[arg(long)]
+    group: String,
+    #[arg(long)]
+    artifact: String,
+    #[arg(long)]
+    arch: Option<String>,
+    /// Version selector with 1-4 numeric components, such as 5 or 5.4.6.12.
+    #[arg(long)]
+    version: String,
+    /// Permit deletion of protected builds in the selection.
+    #[arg(long)]
+    include_protected: bool,
+    /// Execute without an interactive confirmation.
+    #[arg(long)]
+    yes: bool,
+    /// Print the exact deletion plan without deleting.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct PublishArgs {
+    /// Binary to publish. Given explicitly, no build is run and the
+    /// manifest's `path` is ignored.
+    file: Option<PathBuf>,
+    /// Which [[artifact]] to publish, when the manifest declares several.
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    group: Option<String>,
+    #[arg(long)]
+    version: Option<String>,
+    #[arg(long)]
+    arch: Option<String>,
+    /// Publish what is already built, without running build_cmd.
+    #[arg(long)]
+    no_build: bool,
+    /// Resolve and print, build nothing, upload nothing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 fn detect_arch() -> String {
@@ -291,8 +423,7 @@ fn load_manifest(explicit: &Option<PathBuf>) -> anyhow::Result<Manifest> {
         Some(p) => p.clone(),
         None => {
             let cwd = std::env::current_dir()?;
-            manifest::discover(&cwd)
-                .ok_or_else(|| manifest::ManifestError::NotFound(cwd))?
+            manifest::discover(&cwd).ok_or(manifest::ManifestError::NotFound(cwd))?
         }
     };
     Ok(manifest::load(&path)?)
@@ -392,7 +523,9 @@ fn run_build_cmd(cmd: &str, dir: &std::path::Path) -> anyhow::Result<()> {
         .arg(cmd)
         .current_dir(dir)
         .status()
-        .map_err(|e| anyhow::anyhow!("could not run build_cmd `{cmd}` in {}: {e}", dir.display()))?;
+        .map_err(|e| {
+            anyhow::anyhow!("could not run build_cmd `{cmd}` in {}: {e}", dir.display())
+        })?;
     if !status.success() {
         match status.code() {
             Some(c) => anyhow::bail!("build_cmd failed (exit {c}); nothing was published"),
@@ -400,6 +533,47 @@ fn run_build_cmd(cmd: &str, dir: &std::path::Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn probe_version(path: &std::path::Path) -> anyhow::Result<Version> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tokio::process::Command::new(path)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "version probe timed out after 1 second: {} --version",
+            path.display()
+        )
+    })??;
+    if !output.status.success() {
+        anyhow::bail!(
+            "version probe failed with {}: {} --version",
+            output.status,
+            path.display()
+        );
+    }
+    if output.stdout.len() > 4096 {
+        anyhow::bail!("version probe output exceeds 4096 bytes");
+    }
+    let stdout = std::str::from_utf8(&output.stdout)?.trim();
+    let lines: Vec<_> = stdout.lines().collect();
+    if lines.len() != 1 {
+        anyhow::bail!("version probe must print exactly one non-empty line");
+    }
+    let words: Vec<_> = lines[0].split_whitespace().collect();
+    if !(words.len() == 1 || words.len() == 2) {
+        anyhow::bail!("version probe must print `1.0.0` or `name 1.0.0`");
+    }
+    words
+        .last()
+        .unwrap()
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid probed version: {e}"))
 }
 
 /// Write a generated file, or print it when `--out -` was given.
@@ -413,6 +587,34 @@ fn emit(out: &std::path::Path, body: &str, secret: bool) -> anyhow::Result<ExitC
     if secret {
         println!("mode 0600 — this file contains secrets");
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn emit_client_files(
+    remote: &std::path::Path,
+    remote_body: &str,
+    meta: &std::path::Path,
+    meta_body: &str,
+) -> anyhow::Result<ExitCode> {
+    if remote.as_os_str() == "-" || meta.as_os_str() == "-" {
+        anyhow::bail!("paired client config generation requires file paths, not --out -");
+    }
+    if remote == meta {
+        anyhow::bail!("--remote-out and --meta-out must be different paths");
+    }
+    if remote.exists() {
+        return Err(binstore::generate::GenError::Exists(remote.into()).into());
+    }
+    if meta.exists() {
+        return Err(binstore::generate::GenError::Exists(meta.into()).into());
+    }
+    binstore::generate::write_new(remote, remote_body, true)?;
+    if let Err(e) = binstore::generate::write_new(meta, meta_body, false) {
+        let _ = std::fs::remove_file(remote);
+        return Err(e.into());
+    }
+    println!("wrote {} (mode 0600, contains secrets)", remote.display());
+    println!("wrote {} (mode 0644)", meta.display());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -437,8 +639,171 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> anyhow::Result<ExitCode> {
-    let cli = Cli::parse();
-    match cli.command {
+    let Cli {
+        config: global_config,
+        command,
+    } = Cli::parse();
+    let (config, command) = match command {
+        Command::Client {
+            remote,
+            meta,
+            command,
+        } => {
+            if global_config.is_some() {
+                anyhow::bail!("use client --remote instead of global --config");
+            }
+            let command = match command {
+                ClientCommand::Publish(args) => Command::Publish {
+                    args,
+                    manifest: Some(meta),
+                },
+                ClientCommand::Pull { dry_run } => Command::Sync {
+                    manifest: Some(meta),
+                    dry_run,
+                },
+                ClientCommand::List(args) => Command::Catalog(args),
+                ClientCommand::Delete(args) => Command::DeleteSelector(args),
+            };
+            (Some(remote), command)
+        }
+        command => (global_config, command),
+    };
+
+    match command {
+        Command::Client { .. } => unreachable!("client commands are normalized above"),
+        Command::Catalog(args) => {
+            if !(1..=500).contains(&args.limit) {
+                anyhow::bail!("--limit must be between 1 and 500");
+            }
+            let client = client_for(&config_path(&config))?;
+            let (items, next) = match args.command {
+                CatalogCommand::Groups => {
+                    let p = client
+                        .catalog_groups(args.limit, args.cursor.as_deref())
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                    (serde_json::to_value(p.items)?, p.next_cursor)
+                }
+                CatalogCommand::Artifacts { group } => {
+                    let p = client
+                        .catalog_artifacts(&Ident::new(group)?, args.limit, args.cursor.as_deref())
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                    (serde_json::to_value(p.items)?, p.next_cursor)
+                }
+                CatalogCommand::Versions {
+                    group,
+                    artifact,
+                    arch,
+                } => {
+                    let arch = arch.map(Ident::new).transpose()?;
+                    let p = client
+                        .catalog_versions(
+                            &Ident::new(group)?,
+                            &Ident::new(artifact)?,
+                            arch.as_ref(),
+                            args.limit,
+                            args.cursor.as_deref(),
+                        )
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                    (serde_json::to_value(p.items)?, p.next_cursor)
+                }
+                CatalogCommand::Builds {
+                    group,
+                    artifact,
+                    arch,
+                    version,
+                } => {
+                    let c = Coords {
+                        group: Ident::new(group)?,
+                        name: Ident::new(artifact)?,
+                        arch: Ident::new(arch)?,
+                    };
+                    let p = client
+                        .catalog_builds(&c, &version.parse()?, args.limit, args.cursor.as_deref())
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                    (serde_json::to_value(p.items)?, p.next_cursor)
+                }
+            };
+            match args.format {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"items": items, "next_cursor": next})
+                    )?
+                ),
+                OutputFormat::Table => {
+                    for item in items.as_array().into_iter().flatten() {
+                        if let Some(s) = item.as_str() {
+                            println!("{s}");
+                        } else if item.get("version").is_some() {
+                            let b: binstore::model::Build = serde_json::from_value(item.clone())?;
+                            print_builds(&[b]);
+                        } else {
+                            println!("{}", serde_json::to_string(item)?);
+                        }
+                    }
+                    if let Some(cursor) = next {
+                        eprintln!("next_cursor={cursor}");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::DeleteSelector(args) => {
+            let selector: Pin = args.version.parse()?;
+            if selector.is_empty() {
+                anyhow::bail!("--version delete selector cannot be empty");
+            }
+            let c = coords(&args.group, &args.artifact, &args.arch)?;
+            let client = client_for(&config_path(&config))?;
+            let plan = match client.plan_delete(&c, &selector).await {
+                Ok(p) => p,
+                Err(e) => return Ok(report(e)),
+            };
+            println!(
+                "selector {} matches {} build(s), {} protected",
+                selector,
+                plan.builds.len(),
+                plan.protected
+            );
+            print_builds(&plan.builds);
+            if plan.builds.is_empty() || args.dry_run {
+                return Ok(ExitCode::SUCCESS);
+            }
+            if plan.protected > 0 && !args.include_protected {
+                anyhow::bail!(
+                    "selection contains protected builds; pass --include-protected to delete them"
+                );
+            }
+            if !args.yes {
+                if !std::io::stdin().is_terminal() {
+                    anyhow::bail!("refusing non-interactive deletion without --yes");
+                }
+                eprint!("Type `{}` to confirm deletion: ", selector);
+                use std::io::Write;
+                std::io::stderr().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if answer.trim() != selector.to_string() {
+                    anyhow::bail!("confirmation did not match; nothing deleted");
+                }
+            }
+            let deleted = match client
+                .execute_delete(&c, &selector, &plan.token, args.include_protected)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return Ok(report(e)),
+            };
+            println!(
+                "deleted {} build(s); unreferenced blobs are removed by the scheduled sweep",
+                deleted.len()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Serve { server_config } => serve(&server_config).await,
 
         Command::HashPassword { password } => {
@@ -457,16 +822,16 @@ async fn run() -> anyhow::Result<ExitCode> {
         } => {
             let c = coords(&group, &name, &arch)?;
             let pin: Pin = pin.parse()?;
-            let config = config_path(&cli.config);
+            let config_path = config_path(&config);
             let meta_path = client::sidecar_path(&output);
-            let source = endpoint_of(&config);
+            let source = endpoint_of(&config_path);
             // Before anything is installed: a `source` the sidecar writer will
             // refuse must not first leave a binary on disk with no sidecar,
             // where `update` says to run `get` and `get` fails identically
             // forever.
             Sidecar::check_source(&source, &meta_path)?;
 
-            let client = client_for(&config)?;
+            let client = client_for(&config_path)?;
             let build = match client.resolve(&c, &pin).await {
                 Ok(b) => b,
                 Err(e) => return Ok(report(e)),
@@ -481,10 +846,8 @@ async fn run() -> anyhow::Result<ExitCode> {
                 })
                 .unwrap_or(false);
 
-            if !already {
-                if let Err(e) = client.install(&build, &output).await {
-                    return Ok(report(e));
-                }
+            if !already && let Err(e) = client.install(&build, &output).await {
+                return Ok(report(e));
             }
             Sidecar::from_build(&build, pin, source).write(&meta_path)?;
 
@@ -506,7 +869,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             path,
             build,
             previous,
-        } => update(&config_path(&cli.config), &path, build, previous).await,
+        } => update(&config_path(&config), &path, build, previous).await,
 
         Command::Push {
             group,
@@ -517,7 +880,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         } => {
             let c = coords(&group, &name, &arch)?;
             let v: Version = version.parse()?;
-            let client = client_for(&config_path(&cli.config))?;
+            let client = client_for(&config_path(&config))?;
             match client.push_file(&c, &v, &file).await {
                 Ok(out) => {
                     let seq = out["build"]["seq"].as_u64().unwrap_or(0);
@@ -532,10 +895,10 @@ async fn run() -> anyhow::Result<ExitCode> {
                             ""
                         }
                     );
-                    if let Some(pruned) = out["pruned"].as_array() {
-                        if !pruned.is_empty() {
-                            println!("retention removed {} older build(s)", pruned.len());
-                        }
+                    if let Some(pruned) = out["pruned"].as_array()
+                        && !pruned.is_empty()
+                    {
+                        println!("retention removed {} older build(s)", pruned.len());
                     }
                     Ok(ExitCode::SUCCESS)
                 }
@@ -549,7 +912,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             arch,
             pin,
         } => {
-            let client = client_for(&config_path(&cli.config))?;
+            let client = client_for(&config_path(&config))?;
             match (group, name) {
                 (Some(g), Some(n)) => {
                     let c = coords(&g, &n, &arch)?;
@@ -579,7 +942,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             undo,
         } => {
             let c = coords(&group, &name, &arch)?;
-            let client = client_for(&config_path(&cli.config))?;
+            let client = client_for(&config_path(&config))?;
             match client
                 .set_flag(&c, &version.parse()?, build, "yank", !undo)
                 .await
@@ -605,7 +968,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             undo,
         } => {
             let c = coords(&group, &name, &arch)?;
-            let client = client_for(&config_path(&cli.config))?;
+            let client = client_for(&config_path(&config))?;
             match client
                 .set_flag(&c, &version.parse()?, build, "protect", !undo)
                 .await
@@ -623,7 +986,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Prune { keep, dry_run } => {
-            let client = client_for(&config_path(&cli.config))?;
+            let client = client_for(&config_path(&config))?;
             match client.prune(keep, dry_run).await {
                 Ok(v) => {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -634,7 +997,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Fsck => {
-            let client = client_for(&config_path(&cli.config))?;
+            let client = client_for(&config_path(&config))?;
             match client.fsck().await {
                 Ok(v) => {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -645,7 +1008,17 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Publish {
-            file, name, group, version, arch, no_build, dry_run, manifest: manifest_path,
+            args:
+                PublishArgs {
+                    file,
+                    name,
+                    group,
+                    version,
+                    arch,
+                    no_build,
+                    dry_run,
+                },
+            manifest: manifest_path,
         } => {
             let m = load_manifest(&manifest_path)?;
             let entry: &ArtifactEntry = m.select(name.as_deref())?;
@@ -659,7 +1032,16 @@ async fn run() -> anyhow::Result<ExitCode> {
                 arch: arch.clone(),
                 version: version.clone(),
             };
-            let r = manifest::resolve_coords(entry, &flags, &host)?;
+            let r = manifest::resolve_identity(entry, &flags, &host)?;
+            let version_spec = version.as_deref().or(entry.version.as_deref());
+            if let Some(raw) = version_spec.filter(|v| *v != "probe") {
+                let _: Version = raw.parse()?;
+            }
+            let c = Coords {
+                group: Ident::new(&r.group)?,
+                name: Ident::new(&r.name)?,
+                arch: Ident::new(&r.arch)?,
+            };
 
             // An explicit binary wins and suppresses the build: that is
             // already what the positional argument means.
@@ -675,25 +1057,43 @@ async fn run() -> anyhow::Result<ExitCode> {
             };
 
             if dry_run {
-                if file.is_none() && !no_build {
-                    if let Some(cmd) = &entry.build_cmd {
-                        println!("would run: {cmd}   (in {})", m.dir().display());
-                    }
+                let client = client_for_manifest(&m, &config)?;
+                if file.is_none()
+                    && !no_build
+                    && let Some(cmd) = &entry.build_cmd
+                {
+                    println!("would run: {cmd}   (in {})", m.dir().display());
                 }
+                let shown_version = match version_spec {
+                    Some("probe") => "<probe from binary --version>".to_string(),
+                    Some(v) => v.to_string(),
+                    None => match client.resolve(&c, &Pin::any()).await {
+                        Ok(b) => b.version.to_string(),
+                        Err(binstore::client::ClientError::Unresolved(_)) => anyhow::bail!(
+                            "no remote version exists for {}/{} {}; set version, pass --version, or use version = \"probe\"",
+                            r.group,
+                            r.name,
+                            r.arch
+                        ),
+                        Err(e) => return Ok(report(e)),
+                    },
+                };
                 println!(
                     "would publish {}/{} {} {} from {}",
-                    r.group, r.name, r.version, r.arch, path.display()
+                    r.group,
+                    r.name,
+                    shown_version,
+                    r.arch,
+                    path.display()
                 );
-                // Still resolved: a dry run that cannot reach its endpoint is
-                // not a successful dry run.
-                client_for_manifest(&m, &cli.config)?;
                 return Ok(ExitCode::SUCCESS);
             }
 
-            if file.is_none() && !no_build {
-                if let Some(cmd) = &entry.build_cmd {
-                    run_build_cmd(cmd, m.dir())?;
-                }
+            if file.is_none()
+                && !no_build
+                && let Some(cmd) = &entry.build_cmd
+            {
+                run_build_cmd(cmd, m.dir())?;
             }
 
             // Checked before credentials are touched. Existence, not
@@ -726,18 +1126,29 @@ async fn run() -> anyhow::Result<ExitCode> {
                 }
             }
 
+            let client = client_for_manifest(&m, &config)?;
+            let v = match version_spec {
+                Some("probe") => probe_version(&path).await?,
+                Some(v) => v.parse()?,
+                None => match client.resolve(&c, &Pin::any()).await {
+                    Ok(b) => b.version,
+                    Err(binstore::client::ClientError::Unresolved(_)) => anyhow::bail!(
+                        "no remote version exists for {}/{} {}; set version, pass --version, or use version = \"probe\"",
+                        r.group,
+                        r.name,
+                        r.arch
+                    ),
+                    Err(e) => return Ok(report(e)),
+                },
+            };
             println!(
                 "publishing {}/{} {} {} from {}",
-                r.group, r.name, r.version, r.arch, path.display()
+                r.group,
+                r.name,
+                v,
+                r.arch,
+                path.display()
             );
-
-            let c = Coords {
-                group: Ident::new(&r.group)?,
-                name: Ident::new(&r.name)?,
-                arch: Ident::new(&r.arch)?,
-            };
-            let v: Version = r.version.parse()?;
-            let client = client_for_manifest(&m, &cli.config)?;
             let out = match client.push_file(&c, &v, &path).await {
                 Ok(o) => o,
                 Err(e) => return Ok(report(e)),
@@ -750,13 +1161,16 @@ async fn run() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Sync { manifest: manifest_path, dry_run } => {
+        Command::Sync {
+            manifest: manifest_path,
+            dry_run,
+        } => {
             let m = load_manifest(&manifest_path)?;
             // Every sidecar this run writes carries the manifest's endpoint as
             // its `source`, so check it once here rather than after the first
             // artifact has already been installed.
             Sidecar::check_source(&m.endpoint, &m.path)?;
-            let client = client_for_manifest(&m, &cli.config)?;
+            let client = client_for_manifest(&m, &config)?;
             let host = binstore::arch::map_arch(std::env::consts::ARCH);
             let mut results = Vec::new();
 
@@ -806,31 +1220,92 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::GenServerConfig {
-            out, endpoint, bucket, prefix, access_key, secret_key, region,
-            path_style, tls_skip_verify, listen, admin_user, admin_password,
-            keep_per_version, sweep_grace_secs,
+            out,
+            endpoint,
+            bucket,
+            prefix,
+            access_key,
+            secret_key,
+            region,
+            path_style,
+            tls_skip_verify,
+            listen,
+            default_public_download,
+            admin_user,
+            admin_password,
+            cookie_secure,
+            slatedb_poll_interval_secs,
+            keep_per_version,
+            sweep_grace_secs,
+            prune_interval_secs,
         } => {
             let o = binstore::generate::ServerOpts {
-                endpoint, bucket, prefix, access_key, secret_key, region,
-                path_style, tls_skip_verify, listen, admin_user, admin_password,
-                keep_per_version, sweep_grace_secs,
+                endpoint,
+                bucket,
+                prefix,
+                access_key,
+                secret_key,
+                region,
+                path_style,
+                tls_skip_verify,
+                listen,
+                default_public_download,
+                admin_user,
+                admin_password,
+                cookie_secure,
+                slatedb_poll_interval_secs,
+                keep_per_version,
+                sweep_grace_secs,
+                prune_interval_secs,
             };
             let text = binstore::generate::server_config(&o)?;
             emit(&out, &text, true)
         }
 
         Command::GenClientConfig {
-            out, endpoint, read_token, tls_skip_verify, admin_user, admin_password,
+            remote_out,
+            meta_out,
+            endpoint,
+            group,
+            name,
+            install,
+            pin,
+            read_token,
+            tls_skip_verify,
+            admin_user,
+            admin_password,
         } => {
-            let o = binstore::generate::ClientOpts {
-                endpoint, read_token, tls_skip_verify, admin_user, admin_password,
+            let remote = binstore::generate::ClientOpts {
+                endpoint: endpoint.clone(),
+                read_token,
+                tls_skip_verify,
+                admin_user,
+                admin_password,
             };
-            let text = binstore::generate::client_config(&o)?;
-            emit(&out, &text, true)
+            let cwd = std::env::current_dir()?;
+            let name = name.or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let meta = binstore::generate::ManifestOpts {
+                endpoint,
+                group,
+                name,
+                install,
+                pin,
+            };
+            emit_client_files(
+                &remote_out,
+                &binstore::generate::client_config(&remote)?,
+                &meta_out,
+                &binstore::generate::project_manifest(&meta)?,
+            )
         }
 
         Command::GenCredentials {
-            out, endpoint, read_token, admin_user, admin_password, tls_skip_verify,
+            out,
+            endpoint,
+            read_token,
+            admin_user,
+            admin_password,
+            tls_skip_verify,
         } => {
             let path = match out {
                 Some(p) => p,
@@ -838,25 +1313,35 @@ async fn run() -> anyhow::Result<ExitCode> {
                     .ok_or_else(|| anyhow::anyhow!("HOME is not set; pass --out"))?,
             };
             let o = binstore::generate::CredOpts {
-                endpoint, read_token, admin_user, admin_password, tls_skip_verify,
+                endpoint,
+                read_token,
+                admin_user,
+                admin_password,
+                tls_skip_verify,
             };
             emit(&path, &binstore::generate::credentials(&o)?, true)
         }
 
-        Command::Init { out, endpoint, group, name, install, pin } => {
+        Command::Init {
+            out,
+            endpoint,
+            group,
+            name,
+            install,
+            pin,
+        } => {
             let cwd = std::env::current_dir()?;
             // The directory name is the best guess available now that nothing
             // reads Cargo.toml. It is only a prefill: --name overrides it, and
             // the emitted template shows every field publish needs.
-            let name = name.or_else(|| {
-                cwd.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            });
-            let install = install.or_else(|| {
-                name.as_ref().map(|n| format!("/usr/local/bin/{n}"))
-            });
+            let name = name.or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let install = install.or_else(|| name.as_ref().map(|n| format!("/usr/local/bin/{n}")));
             let o = binstore::generate::ManifestOpts {
-                endpoint, group, name, install, pin,
+                endpoint,
+                group,
+                name,
+                install,
+                pin,
             };
             // Not a secret: this file is meant to be committed.
             emit(&out, &binstore::generate::project_manifest(&o)?, false)
@@ -948,17 +1433,20 @@ async fn update(
             Ok(b) => b,
             Err(e) => return Ok(report(e)),
         };
-        let target = builds
-            .iter()
-            .filter(|b| !b.yanked)
-            .find(|b| b.order_key() < (
-                sidecar.version.major,
-                sidecar.version.minor,
-                sidecar.version.patch,
-                sidecar.build,
-            ));
+        let target = builds.iter().filter(|b| !b.yanked).find(|b| {
+            b.order_key()
+                < (
+                    sidecar.version.major,
+                    sidecar.version.minor,
+                    sidecar.version.patch,
+                    sidecar.build,
+                )
+        });
         let Some(build) = target else {
-            eprintln!("binstore: no build older than {}.{}", sidecar.version, sidecar.build);
+            eprintln!(
+                "binstore: no build older than {}.{}",
+                sidecar.version, sidecar.build
+            );
             return Ok(ExitCode::from(client::exit::UNRESOLVED as u8));
         };
         if let Err(e) = client.install(build, path).await {
@@ -1010,8 +1498,7 @@ async fn update(
             if let Err(e) = client.install(&target, path).await {
                 return Ok(report(e));
             }
-            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone())
-                .write(&meta_path)?;
+            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone()).write(&meta_path)?;
             println!(
                 "updated {} to {} ({})",
                 sidecar.name,
@@ -1023,8 +1510,7 @@ async fn update(
             if let Err(e) = client.install(&target, path).await {
                 return Ok(report(e));
             }
-            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone())
-                .write(&meta_path)?;
+            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone()).write(&meta_path)?;
             println!(
                 "pin {} no longer covers {from}; moved to {to}",
                 if sidecar.pin.is_empty() {
@@ -1038,8 +1524,7 @@ async fn update(
             if let Err(e) = client.install(&target, path).await {
                 return Ok(report(e));
             }
-            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone())
-                .write(&meta_path)?;
+            Sidecar::from_build(&target, sidecar.pin.clone(), source.clone()).write(&meta_path)?;
             // Yanked is the common cause, but an outright delete lands here too.
             eprintln!("build {from} is no longer available, rolling back to {to}");
         }
@@ -1080,17 +1565,67 @@ fn entry_coords(
     Ok((c, pin))
 }
 
+async fn run_periodic_prune(store: &Store, retention: &binstore::config::RetentionConfig) {
+    let removed = match store.prune_all(retention.keep_per_version, false).await {
+        Ok(removed) => removed,
+        Err(e) => {
+            tracing::error!(error = %e, "periodic metadata prune failed");
+            return;
+        }
+    };
+    match store.sweep(retention.sweep_grace_secs, false).await {
+        Ok(sweep) => tracing::info!(
+            removed_builds = removed.len(),
+            swept_objects = sweep.deleted.len(),
+            swept_staging = sweep.deleted_staging.len(),
+            skipped_young = sweep.skipped_young,
+            "periodic prune completed"
+        ),
+        Err(e) => tracing::error!(
+            error = %e,
+            removed_builds = removed.len(),
+            "periodic object sweep failed after metadata prune"
+        ),
+    }
+}
+
+fn spawn_periodic_prune(
+    store: Arc<Store>,
+    retention: binstore::config::RetentionConfig,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if retention.prune_interval_secs == 0 {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let period = std::time::Duration::from_secs(retention.prune_interval_secs);
+        let start = tokio::time::Instant::now() + period;
+        let mut ticker = tokio::time::interval_at(start, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            run_periodic_prune(&store, &retention).await;
+        }
+    }))
+}
+
 async fn serve(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
     let cfg = ServerConfig::load(config_path)?;
     let os = Store::object_store(&cfg.store)?;
-    let store = Store::open(os, &cfg.store.prefix, cfg.retention.clone()).await?;
+    let store = Store::open_with_poll_interval(
+        os,
+        &cfg.store.prefix,
+        cfg.retention.clone(),
+        cfg.store.slatedb_poll_interval_secs,
+    )
+    .await?;
 
     let state = AppState {
         store: Arc::new(store),
         auth: Arc::new(AuthContext::new(cfg.auth.clone())),
+        default_public_download: cfg.server.default_public_download,
     };
     let app = api::router(state.clone())
-        .merge(binstore::ui::router(state))
+        .merge(binstore::ui::router(state.clone()))
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.listen).await?;
@@ -1099,9 +1634,15 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
         bucket = %cfg.store.bucket,
         prefix = %cfg.store.prefix,
         keep_per_version = cfg.retention.keep_per_version,
+        prune_interval_secs = cfg.retention.prune_interval_secs,
         "binstore serving"
     );
-    axum::serve(listener, app).await?;
+    let prune_task = spawn_periodic_prune(state.store.clone(), cfg.retention.clone());
+    let result = axum::serve(listener, app).await;
+    if let Some(task) = prune_task {
+        task.abort();
+    }
+    result?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1141,6 +1682,40 @@ mod tests {
         assert!(err.to_string().contains("pin"), "{err}");
     }
 
+    #[tokio::test]
+    async fn periodic_prune_cycle_removes_retention_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let os: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let retention = binstore::config::RetentionConfig {
+            keep_per_version: 1,
+            sweep_grace_secs: 0,
+            prune_interval_secs: 3600,
+        };
+        let store = Store::open(os, "periodic-test", retention.clone())
+            .await
+            .unwrap();
+        let c = Coords {
+            group: Ident::new("tools").unwrap(),
+            name: Ident::new("periodic").unwrap(),
+            arch: Ident::new("amd64").unwrap(),
+        };
+        let version: Version = "1.0.0".parse().unwrap();
+        for bytes in [b"old".as_slice(), b"live"] {
+            let body = bytes::Bytes::copy_from_slice(bytes);
+            let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) });
+            store.push(&c, version, stream, "admin").await.unwrap();
+        }
+        assert_eq!(store.fsck().await.unwrap().orphan_objects.len(), 1);
+
+        run_periodic_prune(&store, &retention).await;
+
+        let report = store.fsck().await.unwrap();
+        assert!(report.orphan_objects.is_empty());
+        assert_eq!(report.rows, 1);
+        assert_eq!(report.objects, 1);
+    }
+
     /// The plumbing half of the endpoint binding: whatever this function hands
     /// the resolver has to carry the config file's *own* endpoint, not the
     /// manifest's. The resolver's matching rule is tested in `manifest`; this
@@ -1161,7 +1736,10 @@ mod tests {
             .unwrap()
             .expect("a readable config is a source");
         assert_eq!(bound.endpoint, "https://mine.internal:8080");
-        assert_eq!(bound.credentials.read_token.as_deref(), Some("machine-secret"));
+        assert_eq!(
+            bound.credentials.read_token.as_deref(),
+            Some("machine-secret")
+        );
 
         let no_env = |_: &str| None;
         let sources = manifest::CredentialSources {
@@ -1185,7 +1763,10 @@ mod tests {
     #[test]
     fn an_absent_config_is_simply_not_a_source() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(endpoint_credentials(&dir.path().join("nope")).unwrap().is_none());
+        assert!(
+            endpoint_credentials(&dir.path().join("nope"))
+                .unwrap()
+                .is_none()
+        );
     }
-
 }

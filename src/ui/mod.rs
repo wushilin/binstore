@@ -11,7 +11,7 @@ mod style;
 use crate::api::AppState;
 use crate::auth::{AuthContext, SESSION_COOKIE};
 use axum::extract::State;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -161,8 +161,7 @@ async fn do_login(State(st): State<AppState>, Form(f): Form<LoginForm>) -> Respo
             .into_response();
     }
     let (token, _csrf) = st.auth.sessions.create(&f.username);
-    let cookie =
-        format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200");
+    let cookie = st.auth.session_cookie(&token, 43200);
     let mut resp = Redirect::to("/").into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
@@ -170,20 +169,19 @@ async fn do_login(State(st): State<AppState>, Form(f): Form<LoginForm>) -> Respo
 }
 
 async fn do_logout(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
-    if let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = raw
+    if let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && let Some(tok) = raw
             .split(';')
             .filter_map(|kv| kv.trim().split_once('='))
             .find(|(k, _)| *k == SESSION_COOKIE)
             .map(|(_, v)| v)
-        {
-            st.auth.sessions.remove(tok);
-        }
+    {
+        st.auth.sessions.remove(tok);
     }
     let mut resp = Redirect::to("/login").into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static("binstore_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+        HeaderValue::from_str(&st.auth.session_cookie("", 0)).unwrap(),
     );
     resp
 }
@@ -204,7 +202,10 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/login", post(do_login))
         .route("/ui/logout", post(do_logout))
         .route("/a/{group}/{name}", get(pages::artifact_page))
-        .route("/a/{group}/{name}/{arch}/{version}", get(pages::builds_page))
+        .route(
+            "/a/{group}/{name}/{arch}/{version}",
+            get(pages::builds_page),
+        )
         .route("/prune", get(pages::prune_page))
         .route("/ui/yank", post(actions::ui_yank))
         .route("/ui/protect", post(actions::ui_protect))

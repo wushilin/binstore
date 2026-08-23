@@ -116,7 +116,10 @@ mod tests {
         );
         assert_eq!(parse("bytes=100-"), Some(RangeSpec::Offset(100)));
         assert_eq!(parse("bytes=-500"), Some(RangeSpec::Suffix(500)));
-        assert_eq!(parse(" bytes=0-9 "), Some(RangeSpec::Bounded { start: 0, end: 9 }));
+        assert_eq!(
+            parse(" bytes=0-9 "),
+            Some(RangeSpec::Bounded { start: 0, end: 9 })
+        );
     }
 
     #[test]
@@ -147,7 +150,13 @@ mod tests {
     #[test]
     fn a_range_past_the_end_is_clamped_not_rejected() {
         assert_eq!(
-            resolve(RangeSpec::Bounded { start: 90, end: 999 }, 100),
+            resolve(
+                RangeSpec::Bounded {
+                    start: 90,
+                    end: 999
+                },
+                100
+            ),
             RangeRequest::Partial(90..100)
         );
         assert_eq!(
@@ -159,10 +168,19 @@ mod tests {
     #[test]
     fn a_start_at_or_past_the_end_is_unsatisfiable() {
         assert_eq!(
-            resolve(RangeSpec::Bounded { start: 100, end: 200 }, 100),
+            resolve(
+                RangeSpec::Bounded {
+                    start: 100,
+                    end: 200
+                },
+                100
+            ),
             RangeRequest::Unsatisfiable
         );
-        assert_eq!(resolve(RangeSpec::Offset(100), 100), RangeRequest::Unsatisfiable);
+        assert_eq!(
+            resolve(RangeSpec::Offset(100), 100),
+            RangeRequest::Unsatisfiable
+        );
         assert_eq!(
             resolve(RangeSpec::Offset(0), 0),
             RangeRequest::Unsatisfiable,
@@ -172,13 +190,19 @@ mod tests {
 
     #[test]
     fn suffix_ranges_count_back_from_the_end() {
-        assert_eq!(resolve(RangeSpec::Suffix(10), 100), RangeRequest::Partial(90..100));
+        assert_eq!(
+            resolve(RangeSpec::Suffix(10), 100),
+            RangeRequest::Partial(90..100)
+        );
         assert_eq!(
             resolve(RangeSpec::Suffix(500), 100),
             RangeRequest::Partial(0..100),
             "asking for more than exists yields everything"
         );
-        assert_eq!(resolve(RangeSpec::Suffix(0), 100), RangeRequest::Unsatisfiable);
+        assert_eq!(
+            resolve(RangeSpec::Suffix(0), 100),
+            RangeRequest::Unsatisfiable
+        );
     }
 
     #[test]
@@ -186,16 +210,25 @@ mod tests {
         assert_eq!(evaluate(None, 100), RangeRequest::Whole);
         assert_eq!(evaluate(Some("bytes=0-9,20-29"), 100), RangeRequest::Whole);
         assert_eq!(evaluate(Some("nonsense"), 100), RangeRequest::Whole);
-        assert_eq!(evaluate(Some("bytes=0-9"), 100), RangeRequest::Partial(0..10));
+        assert_eq!(
+            evaluate(Some("bytes=0-9"), 100),
+            RangeRequest::Partial(0..10)
+        );
     }
 
     /// Resuming an interrupted download is the case that matters in practice:
     /// `curl -C -` sends `bytes=<already-have>-`.
     #[test]
     fn curl_resume_pattern_works() {
-        assert_eq!(evaluate(Some("bytes=30-"), 100), RangeRequest::Partial(30..100));
+        assert_eq!(
+            evaluate(Some("bytes=30-"), 100),
+            RangeRequest::Partial(30..100)
+        );
         // Already complete: a resume of a finished file is unsatisfiable, which
         // is exactly how curl detects "nothing left to do".
-        assert_eq!(evaluate(Some("bytes=100-"), 100), RangeRequest::Unsatisfiable);
+        assert_eq!(
+            evaluate(Some("bytes=100-"), 100),
+            RangeRequest::Unsatisfiable
+        );
     }
 }

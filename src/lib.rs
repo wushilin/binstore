@@ -11,10 +11,12 @@ pub mod config;
 pub mod generate;
 pub mod keys;
 pub mod manifest;
-pub mod store;
-pub mod ui;
 pub mod model;
 pub mod range;
+pub mod store;
+pub mod ui;
+
+pub const BUILD_ID: &str = env!("BINSTORE_BUILD_ID");
 
 use chrono::{TimeZone, Utc};
 

@@ -16,7 +16,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as OsPath;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
 use sha2::{Digest, Sha256};
-use slatedb::{Db, DbBuilder};
+use slatedb::{Db, DbBuilder, WriteBatch};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -36,6 +36,10 @@ pub enum StoreError {
     },
     #[error("build {0} not found")]
     NotFound(String),
+    #[error("delete plan is stale; preview the selector again")]
+    StalePlan,
+    #[error("delete selection contains {0} protected build(s); retry with include_protected")]
+    Protected(usize),
     #[error("object {sha256} is missing for build {build}")]
     MissingObject { sha256: String, build: String },
     #[error("configuring object store: {0}")]
@@ -55,6 +59,8 @@ pub struct PushOutcome {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SweepReport {
     pub deleted: Vec<String>,
+    /// Abandoned upload staging objects removed outside the grace window.
+    pub deleted_staging: Vec<String>,
     /// Unreferenced but still inside the grace window, so left alone.
     pub skipped_young: usize,
 }
@@ -69,11 +75,22 @@ pub struct FsckReport {
     pub objects: usize,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeletePlan {
+    pub selector: String,
+    pub builds: Vec<Build>,
+    pub protected: usize,
+    pub token: String,
+}
+
 pub struct Store {
     db: Arc<Db>,
     os: Arc<dyn ObjectStore>,
     prefix: String,
     pub retention: RetentionConfig,
+    /// Serializes the short metadata/promotion phase of mutations. Upload bodies
+    /// are written to isolated staging objects before this lock is taken.
+    mutation: tokio::sync::Mutex<()>,
 }
 
 /// Join a store prefix with a path segment, tolerating an empty prefix.
@@ -112,13 +129,37 @@ impl Store {
         prefix: &str,
         retention: RetentionConfig,
     ) -> Result<Self, StoreError> {
+        Self::open_with_poll_interval(os, prefix, retention, 60).await
+    }
+
+    pub async fn open_with_poll_interval(
+        os: Arc<dyn ObjectStore>,
+        prefix: &str,
+        retention: RetentionConfig,
+        poll_interval_secs: u64,
+    ) -> Result<Self, StoreError> {
         let db_path = OsPath::from(join(prefix, "slatedb"));
-        let db = DbBuilder::new(db_path, os.clone()).build().await?;
+        let interval = std::time::Duration::from_secs(poll_interval_secs.max(1));
+        let mut settings = slatedb::Settings {
+            manifest_poll_interval: interval,
+            ..Default::default()
+        };
+        if let Some(compactor) = &mut settings.compactor_options {
+            compactor.poll_interval = interval;
+            if let Some(worker) = &mut compactor.worker {
+                worker.compactions_poll_interval = interval;
+            }
+        }
+        let db = DbBuilder::new(db_path, os.clone())
+            .with_settings(settings)
+            .build()
+            .await?;
         Ok(Store {
             db: Arc::new(db),
             os,
             prefix: prefix.to_string(),
             retention,
+            mutation: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -141,6 +182,10 @@ impl Store {
         OsPath::from(join(&self.prefix, "objects"))
     }
 
+    fn staging_prefix(&self) -> OsPath {
+        OsPath::from(join(&self.prefix, "staging"))
+    }
+
     // ------------------------------------------------------------ reads
 
     async fn scan(&self, prefix: &str) -> Result<Vec<Build>, StoreError> {
@@ -156,7 +201,7 @@ impl Store {
             out.push(build);
         }
         // Newest first. Ordering is by version then seq, never by time.
-        out.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
+        out.sort_by_key(|b| std::cmp::Reverse(b.order_key()));
         Ok(out)
     }
 
@@ -200,6 +245,11 @@ impl Store {
                 Ok(Some(b))
             }
         }
+    }
+
+    pub async fn ready(&self) -> Result<(), StoreError> {
+        let _ = self.db.get(b"health/ready").await?;
+        Ok(())
     }
 
     /// Stream a build's bytes.
@@ -274,7 +324,14 @@ impl Store {
 
         futures::pin_mut!(body);
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| StoreError::Body(e.to_string()))?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    let message = e.to_string();
+                    let _ = writer.abort().await;
+                    return Err(StoreError::Body(message));
+                }
+            };
             sha.update(&chunk);
             md5.update(&chunk);
             size += chunk.len() as u64;
@@ -286,19 +343,37 @@ impl Store {
         let md5 = hex::encode(md5.finalize());
         let final_path = self.object_path(&sha256);
 
+        // Only the promotion and metadata commit are serialized. This prevents
+        // prune from seeing a final object without its row and makes sequence
+        // allocation a real single-writer operation within this server.
+        let _mutation = self.mutation.lock().await;
+
         // Dedup: identical rebuilds cost nothing.
-        let deduped = self.os.head(&final_path).await.is_ok();
-        if deduped {
-            self.os.delete(&staging).await?;
-        } else {
-            self.os.copy(&staging, &final_path).await?;
-            self.os.delete(&staging).await?;
+        let deduped = match self.os.head(&final_path).await {
+            Ok(_) => true,
+            Err(object_store::Error::NotFound { .. }) => false,
+            Err(e) => {
+                let _ = self.os.delete(&staging).await;
+                return Err(e.into());
+            }
+        };
+        if !deduped && let Err(e) = self.os.copy(&staging, &final_path).await {
+            let _ = self.os.delete(&staging).await;
+            return Err(e.into());
+        }
+        // Staging is never part of a valid build. A cleanup failure must not
+        // turn an otherwise valid push into a retry that creates another build;
+        // sweep removes any old remnant later.
+        if let Err(e) = self.os.delete(&staging).await {
+            tracing::warn!(error = %e, path = %staging, "failed to remove upload staging object");
         }
 
-        // Allocate the sequence from a monotonic counter that delete and prune
-        // never touch, so a sequence number is never reused. Written before the
-        // row so a crash can only skip numbers, never repeat one.
-        let seq = self.next_seq(c, &version).await?;
+        let seq_key = keys::seqmax_key(c, &version);
+        let current = match self.db.get(seq_key.as_bytes()).await? {
+            Some(raw) => String::from_utf8_lossy(&raw).parse::<u64>().unwrap_or(0),
+            None => 0,
+        };
+        let seq = current + 1;
 
         let build = Build {
             group: c.group.clone(),
@@ -314,10 +389,18 @@ impl Store {
             yanked: false,
             uploaded_by: uploaded_by.to_string(),
         };
-        self.put_build(&build).await?;
+        // The number is allocated only when its row can be linked. SlateDB
+        // commits both writes atomically, so an ordinary failed upload cannot
+        // leave a sequence hole or a counter without its build.
+        let build_key = keys::build_key(c, &build.version, build.seq);
+        let build_value = serde_json::to_vec(&build).expect("Build serializes");
+        let mut batch = WriteBatch::new();
+        batch.put(seq_key.as_bytes(), seq.to_string().as_bytes());
+        batch.put(build_key.as_bytes(), &build_value);
+        self.db.write(batch).await?;
 
         let pruned = self
-            .prune_version(c, &version, self.retention.keep_per_version, false)
+            .prune_version_locked(c, &version, self.retention.keep_per_version, false)
             .await?
             .into_iter()
             .map(|b| b.full_id())
@@ -328,17 +411,6 @@ impl Store {
             deduped,
             pruned,
         })
-    }
-
-    async fn next_seq(&self, c: &Coords, v: &Version) -> Result<u64, StoreError> {
-        let key = keys::seqmax_key(c, v);
-        let current = match self.db.get(key.as_bytes()).await? {
-            Some(raw) => String::from_utf8_lossy(&raw).parse::<u64>().unwrap_or(0),
-            None => 0,
-        };
-        let next = current + 1;
-        self.db.put(key.as_bytes(), next.to_string().as_bytes()).await?;
-        Ok(next)
     }
 
     async fn put_build(&self, b: &Build) -> Result<(), StoreError> {
@@ -360,6 +432,7 @@ impl Store {
         seq: u64,
         yanked: bool,
     ) -> Result<Build, StoreError> {
+        let _mutation = self.mutation.lock().await;
         self.mutate_flag(c, v, seq, |b| b.yanked = yanked).await
     }
 
@@ -371,6 +444,7 @@ impl Store {
         seq: u64,
         protected: bool,
     ) -> Result<Build, StoreError> {
+        let _mutation = self.mutation.lock().await;
         self.mutate_flag(c, v, seq, |b| b.protected = protected)
             .await
     }
@@ -399,6 +473,7 @@ impl Store {
         v: &Version,
         seq: u64,
     ) -> Result<Build, StoreError> {
+        let _mutation = self.mutation.lock().await;
         let b = self
             .get_build(c, v, seq)
             .await?
@@ -410,6 +485,7 @@ impl Store {
     }
 
     pub async fn delete_version(&self, c: &Coords, v: &Version) -> Result<Vec<Build>, StoreError> {
+        let _mutation = self.mutation.lock().await;
         let builds = self.scan(&keys::version_prefix(c, v)).await?;
         for b in &builds {
             self.db
@@ -421,10 +497,66 @@ impl Store {
         Ok(builds)
     }
 
+    fn delete_plan_from_builds(selector: &Pin, builds: Vec<Build>) -> DeletePlan {
+        let protected = builds.iter().filter(|b| b.protected).count();
+        let mut hasher = Sha256::new();
+        hasher.update(selector.to_string());
+        for b in &builds {
+            hasher.update(b.full_id());
+            hasher.update([b.protected as u8, b.yanked as u8]);
+            hasher.update(b.sha256.as_bytes());
+        }
+        DeletePlan {
+            selector: selector.to_string(),
+            builds,
+            protected,
+            token: hex::encode(hasher.finalize()),
+        }
+    }
+
+    pub async fn plan_delete(&self, c: &Coords, selector: &Pin) -> Result<DeletePlan, StoreError> {
+        let builds = self.list_builds(c, selector).await?;
+        Ok(Self::delete_plan_from_builds(selector, builds))
+    }
+
+    pub async fn execute_delete(
+        &self,
+        c: &Coords,
+        selector: &Pin,
+        token: &str,
+        include_protected: bool,
+    ) -> Result<Vec<Build>, StoreError> {
+        let _mutation = self.mutation.lock().await;
+        let current = Self::delete_plan_from_builds(selector, self.list_builds(c, selector).await?);
+        if current.token != token {
+            return Err(StoreError::StalePlan);
+        }
+        if current.protected > 0 && !include_protected {
+            return Err(StoreError::Protected(current.protected));
+        }
+        let mut batch = WriteBatch::new();
+        for b in &current.builds {
+            batch.delete(keys::build_key(c, &b.version, b.seq).as_bytes());
+        }
+        self.db.write(batch).await?;
+        Ok(current.builds)
+    }
+
     // ------------------------------------------------------------ retention
 
     /// Keep the newest `keep` non-protected builds of one version.
     pub async fn prune_version(
+        &self,
+        c: &Coords,
+        v: &Version,
+        keep: usize,
+        dry_run: bool,
+    ) -> Result<Vec<Build>, StoreError> {
+        let _mutation = self.mutation.lock().await;
+        self.prune_version_locked(c, v, keep, dry_run).await
+    }
+
+    async fn prune_version_locked(
         &self,
         c: &Coords,
         v: &Version,
@@ -449,24 +581,25 @@ impl Store {
 
     /// Apply retention across the whole store.
     pub async fn prune_all(&self, keep: usize, dry_run: bool) -> Result<Vec<Build>, StoreError> {
+        let _mutation = self.mutation.lock().await;
         let mut groups: BTreeMap<(Coords, Version), ()> = BTreeMap::new();
         for b in self.all_builds().await? {
             groups.insert((b.coords(), b.version), ());
         }
         let mut doomed = Vec::new();
         for (c, v) in groups.into_keys() {
-            doomed.extend(self.prune_version(&c, &v, keep, dry_run).await?);
+            doomed.extend(self.prune_version_locked(&c, &v, keep, dry_run).await?);
         }
         Ok(doomed)
     }
 
     /// Delete objects no metadata row references.
     ///
-    /// The grace period is load-bearing rather than a nicety: an upload writes
-    /// its blob before committing its row, and axum serves requests
-    /// concurrently, so without it a prune landing mid-upload would delete a
-    /// blob that is about to be referenced. No in-flight upload outlives an hour.
+    /// Promotion and metadata commit share the mutation gate with this sweep,
+    /// so it cannot race a live upload. The grace period protects crash remnants
+    /// and abandoned staging data long enough for an operator to investigate.
     pub async fn sweep(&self, grace_secs: u64, dry_run: bool) -> Result<SweepReport, StoreError> {
+        let _mutation = self.mutation.lock().await;
         let live: HashSet<String> = self
             .all_builds()
             .await?
@@ -493,6 +626,19 @@ impl Store {
                 self.os.delete(&meta.location).await?;
             }
             report.deleted.push(sha.to_string());
+        }
+
+        let mut staging = self.os.list(Some(&self.staging_prefix()));
+        while let Some(meta) = staging.next().await {
+            let meta = meta?;
+            if meta.last_modified > cutoff {
+                report.skipped_young += 1;
+                continue;
+            }
+            if !dry_run {
+                self.os.delete(&meta.location).await?;
+            }
+            report.deleted_staging.push(meta.location.to_string());
         }
         Ok(report)
     }

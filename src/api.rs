@@ -6,10 +6,10 @@
 
 use crate::auth::{AdminAccess, AuthContext, Principal, ReadAccess, SESSION_COOKIE};
 use crate::model::{Build, Coords, Ident, ParseError, Pin, Version};
-use crate::store::{Store, StoreError};
+use crate::store::{DeletePlan, Store, StoreError};
 use axum::body::Body;
 use axum::extract::{FromRef, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub struct AppState {
     pub store: Arc<Store>,
     pub auth: Arc<AuthContext>,
+    pub default_public_download: bool,
 }
 
 impl FromRef<AppState> for Arc<AuthContext> {
@@ -52,6 +53,8 @@ impl From<StoreError> for ApiError {
             // A row pointing at absent bytes is server damage, not a client error.
             StoreError::MissingObject { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             StoreError::Body(_) => StatusCode::BAD_REQUEST,
+            StoreError::StalePlan => StatusCode::CONFLICT,
+            StoreError::Protected(_) => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(code, e.to_string())
@@ -91,6 +94,41 @@ struct ArtifactSummary {
     latest: Option<Build>,
 }
 
+#[derive(Serialize)]
+struct Page<T> {
+    items: Vec<T>,
+    next_cursor: Option<String>,
+}
+
+fn page<T: Clone>(items: &[T], q: &BTreeMap<String, String>) -> ApiResult<Page<T>> {
+    let limit = q
+        .get("limit")
+        .map(|s| s.parse::<usize>())
+        .transpose()
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "limit must be an integer".into()))?
+        .unwrap_or(50)
+        .clamp(1, 500);
+    let offset = match q.get("cursor") {
+        None => 0,
+        Some(cursor) => {
+            let bytes = hex::decode(cursor)
+                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid cursor".into()))?;
+            let raw: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid cursor".into()))?;
+            u64::from_be_bytes(raw) as usize
+        }
+    };
+    if offset > items.len() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid cursor".into()));
+    }
+    let end = (offset + limit).min(items.len());
+    Ok(Page {
+        items: items[offset..end].to_vec(),
+        next_cursor: (end < items.len()).then(|| hex::encode((end as u64).to_be_bytes())),
+    })
+}
+
 /// `key=value` rendering of a build — the sidecar format, so a shell client
 /// never needs `jq`.
 fn build_as_env(b: &Build) -> String {
@@ -124,7 +162,7 @@ async fn list_artifacts(
     let out = by_coords
         .into_iter()
         .map(|(c, mut bs)| {
-            bs.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
+            bs.sort_by_key(|b| std::cmp::Reverse(b.order_key()));
             let mut versions: Vec<String> = bs.iter().map(|b| b.version.to_string()).collect();
             versions.dedup();
             ArtifactSummary {
@@ -140,6 +178,102 @@ async fn list_artifacts(
     Ok(Json(out))
 }
 
+async fn catalog_groups(
+    _: ReadAccess,
+    State(st): State<AppState>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> ApiResult<Json<Page<String>>> {
+    let mut groups: Vec<String> = st
+        .store
+        .all_builds()
+        .await?
+        .into_iter()
+        .map(|b| b.group.to_string())
+        .collect();
+    groups.sort();
+    groups.dedup();
+    Ok(Json(page(&groups, &q)?))
+}
+
+async fn catalog_artifacts(
+    _: ReadAccess,
+    State(st): State<AppState>,
+    Path(group): Path<String>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> ApiResult<Json<Page<serde_json::Value>>> {
+    let group = Ident::new(group)?;
+    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for b in st
+        .store
+        .all_builds()
+        .await?
+        .into_iter()
+        .filter(|b| b.group == group)
+    {
+        by_name
+            .entry(b.name.to_string())
+            .or_default()
+            .push(b.arch.to_string());
+    }
+    let items: Vec<_> = by_name
+        .into_iter()
+        .map(|(name, mut arches)| {
+            arches.sort();
+            arches.dedup();
+            serde_json::json!({"name": name, "arches": arches})
+        })
+        .collect();
+    Ok(Json(page(&items, &q)?))
+}
+
+async fn catalog_versions(
+    _: ReadAccess,
+    State(st): State<AppState>,
+    Path((group, name)): Path<(String, String)>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> ApiResult<Json<Page<String>>> {
+    let group = Ident::new(group)?;
+    let name = Ident::new(name)?;
+    let arch = q.get("arch").map(|s| Ident::new(s.clone())).transpose()?;
+    let mut versions: Vec<Version> = st
+        .store
+        .all_builds()
+        .await?
+        .into_iter()
+        .filter(|b| {
+            b.group == group && b.name == name && arch.as_ref().is_none_or(|a| &b.arch == a)
+        })
+        .map(|b| b.version)
+        .collect();
+    versions.sort_by(|a, b| b.cmp(a));
+    versions.dedup();
+    let items: Vec<String> = versions.into_iter().map(|v| v.to_string()).collect();
+    Ok(Json(page(&items, &q)?))
+}
+
+async fn catalog_builds(
+    _: ReadAccess,
+    State(st): State<AppState>,
+    Path((group, name, arch)): Path<(String, String, String)>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> ApiResult<Json<Page<Build>>> {
+    let c = coords(group, name, arch)?;
+    let pin = parse_pin(&q)?;
+    let builds = st.store.list_builds(&c, &pin).await?;
+    Ok(Json(page(&builds, &q)?))
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(
+        serde_json::json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "build": crate::BUILD_ID}),
+    )
+}
+
+async fn readyz(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    st.store.ready().await?;
+    Ok(Json(serde_json::json!({"status": "ready"})))
+}
+
 async fn artifact_detail(
     _: ReadAccess,
     State(st): State<AppState>,
@@ -149,13 +283,16 @@ async fn artifact_detail(
     let name = Ident::new(name)?;
     let all = st.store.all_builds().await?;
     let mut by_coords: BTreeMap<Coords, Vec<Build>> = BTreeMap::new();
-    for b in all.into_iter().filter(|b| b.group == group && b.name == name) {
+    for b in all
+        .into_iter()
+        .filter(|b| b.group == group && b.name == name)
+    {
         by_coords.entry(b.coords()).or_default().push(b);
     }
     let out = by_coords
         .into_iter()
         .map(|(c, mut bs)| {
-            bs.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
+            bs.sort_by_key(|b| std::cmp::Reverse(b.order_key()));
             let mut versions: Vec<String> = bs.iter().map(|b| b.version.to_string()).collect();
             versions.dedup();
             ArtifactSummary {
@@ -248,7 +385,12 @@ fn pick_arch(builds: &[Build], requested: Option<&String>) -> ApiResult<Ident> {
 }
 
 /// Every build of an artifact, newest first, optionally narrowed by arch.
-async fn builds_of(st: &AppState, group: &Ident, name: &Ident, arch: Option<&Ident>) -> ApiResult<Vec<Build>> {
+async fn builds_of(
+    st: &AppState,
+    group: &Ident,
+    name: &Ident,
+    arch: Option<&Ident>,
+) -> ApiResult<Vec<Build>> {
     let mut builds: Vec<Build> = st
         .store
         .all_builds()
@@ -258,7 +400,7 @@ async fn builds_of(st: &AppState, group: &Ident, name: &Ident, arch: Option<&Ide
         .filter(|b| arch.is_none_or(|a| &b.arch == a))
         .collect();
     // Numeric ordering, never lexicographic: "5.0.10" must outrank "5.0.9".
-    builds.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
+    builds.sort_by_key(|b| std::cmp::Reverse(b.order_key()));
     Ok(builds)
 }
 
@@ -276,16 +418,16 @@ async fn artifact_by_selector(
     let group = Ident::new(group)?;
     let name = Ident::new(name)?;
 
-    if let Ok(pin) = selector.parse::<Pin>() {
-        if !pin.is_empty() {
-            let arch = q.get("arch").map(|a| Ident::new(a.clone())).transpose()?;
-            let all = builds_of(&st, &group, &name, arch.as_ref()).await?;
-            return Ok(Json(
-                all.into_iter()
-                    .filter(|b| pin.matches(&b.version, b.seq))
-                    .collect(),
-            ));
-        }
+    if let Ok(pin) = selector.parse::<Pin>()
+        && !pin.is_empty()
+    {
+        let arch = q.get("arch").map(|a| Ident::new(a.clone())).transpose()?;
+        let all = builds_of(&st, &group, &name, arch.as_ref()).await?;
+        return Ok(Json(
+            all.into_iter()
+                .filter(|b| pin.matches(&b.version, b.seq))
+                .collect(),
+        ));
     }
 
     let arch = Ident::new(selector)?;
@@ -323,17 +465,24 @@ async fn latest_impl(
     q: BTreeMap<String, String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let build = latest_build(&st, group, name, &pin, q.get("arch")).await?;
+    stream_build(&st, build, range_of(&headers).as_deref()).await
+}
+
+async fn latest_build(
+    st: &AppState,
+    group: String,
+    name: String,
+    pin: &Pin,
+    requested_arch: Option<&String>,
+) -> ApiResult<Build> {
     let group = Ident::new(group)?;
     let name = Ident::new(name)?;
-    let candidates = builds_of(&st, &group, &name, None).await?;
-    let arch = pick_arch(&candidates, q.get("arch"))?;
+    let candidates = builds_of(st, &group, &name, None).await?;
+    let arch = pick_arch(&candidates, requested_arch)?;
 
-    let c = Coords {
-        group,
-        name,
-        arch,
-    };
-    let build = st.store.resolve(&c, &pin).await?.ok_or_else(|| {
+    let c = Coords { group, name, arch };
+    st.store.resolve(&c, pin).await?.ok_or_else(|| {
         let shown = if pin.is_empty() {
             "<any>".to_string()
         } else {
@@ -343,7 +492,33 @@ async fn latest_impl(
             StatusCode::NOT_FOUND,
             format!("pin {shown} resolves to no build for {}", c.arch),
         )
-    })?;
+    })
+}
+
+/// Public curl-friendly latest download. Sending the previously returned hex
+/// `md5` header turns this into a cheap change check with a 304 response.
+async fn public_latest(
+    State(st): State<AppState>,
+    Path((group, name)): Path<(String, String)>,
+    Query(q): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    if !st.default_public_download {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
+    }
+    let header_arch = headers
+        .get("arch")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let requested_arch = q.get("arch").or(header_arch.as_ref());
+    let build = latest_build(&st, group, name, &Pin::any(), requested_arch).await?;
+    let unchanged = headers
+        .get("md5")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|md5| md5.eq_ignore_ascii_case(&build.md5));
+    if unchanged {
+        return Ok((StatusCode::NOT_MODIFIED, download_headers(&build)).into_response());
+    }
     stream_build(&st, build, range_of(&headers).as_deref()).await
 }
 
@@ -361,6 +536,7 @@ fn download_headers(b: &Build) -> HeaderMap {
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     // Let a curl-only client verify and record provenance without a second call.
     for (name, value) in [
+        ("md5", b.md5.clone()),
         ("x-binstore-sha256", b.sha256.clone()),
         ("x-binstore-md5", b.md5.clone()),
         ("x-binstore-version", b.version.to_string()),
@@ -515,6 +691,50 @@ async fn delete_all_of_version(
     Ok(Json(st.store.delete_version(&c, &v).await?))
 }
 
+async fn plan_delete(
+    _: AdminAccess,
+    State(st): State<AppState>,
+    Path((group, name, arch, selector)): Path<(String, String, String, String)>,
+) -> ApiResult<Json<DeletePlan>> {
+    let c = coords(group, name, arch)?;
+    let selector: Pin = selector.parse()?;
+    if selector.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "delete selector cannot be empty".into(),
+        ));
+    }
+    Ok(Json(st.store.plan_delete(&c, &selector).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct ExecuteDeleteBody {
+    token: String,
+    #[serde(default)]
+    include_protected: bool,
+}
+
+async fn execute_delete(
+    _: AdminAccess,
+    State(st): State<AppState>,
+    Path((group, name, arch, selector)): Path<(String, String, String, String)>,
+    Json(body): Json<ExecuteDeleteBody>,
+) -> ApiResult<Json<Vec<Build>>> {
+    let c = coords(group, name, arch)?;
+    let selector: Pin = selector.parse()?;
+    if selector.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "delete selector cannot be empty".into(),
+        ));
+    }
+    Ok(Json(
+        st.store
+            .execute_delete(&c, &selector, &body.token, body.include_protected)
+            .await?,
+    ))
+}
+
 #[derive(serde::Deserialize)]
 struct FlagBody {
     #[serde(default)]
@@ -566,6 +786,7 @@ async fn prune(
         "keep": keep,
         "removed_builds": doomed.iter().map(|b| format!("{}/{}/{} {}", b.group, b.name, b.arch, b.full_id())).collect::<Vec<_>>(),
         "swept_objects": sweep.deleted,
+        "swept_staging": sweep.deleted_staging,
         "skipped_young": sweep.skipped_young,
     })))
 }
@@ -582,10 +803,7 @@ pub struct LoginBody {
     pub password: String,
 }
 
-async fn login(
-    State(st): State<AppState>,
-    Json(body): Json<LoginBody>,
-) -> ApiResult<Response> {
+async fn login(State(st): State<AppState>, Json(body): Json<LoginBody>) -> ApiResult<Response> {
     if body.username != st.auth.config.admin_user
         || !crate::auth::verify_password(&body.password, &st.auth.config.admin_password_hash)
     {
@@ -595,9 +813,7 @@ async fn login(
         ));
     }
     let (token, csrf) = st.auth.sessions.create(&body.username);
-    let cookie = format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"
-    );
+    let cookie = st.auth.session_cookie(&token, 43200);
     let mut resp = Json(serde_json::json!({ "csrf": csrf })).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
@@ -605,22 +821,19 @@ async fn login(
 }
 
 async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        if let Some(token) = raw
+    if let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && let Some(token) = raw
             .split(';')
             .filter_map(|kv| kv.trim().split_once('='))
             .find(|(k, _)| *k == SESSION_COOKIE)
             .map(|(_, v)| v)
-        {
-            st.auth.sessions.remove(token);
-        }
+    {
+        st.auth.sessions.remove(token);
     }
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static(
-            "binstore_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        ),
+        HeaderValue::from_str(&st.auth.session_cookie("", 0)).unwrap(),
     );
     resp
 }
@@ -637,10 +850,34 @@ async fn whoami(ReadAccess(p): ReadAccess) -> Json<serde_json::Value> {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/public/{group}/{name}/latest", get(public_latest))
         .route("/api/v1/whoami", get(whoami))
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/artifacts", get(list_artifacts))
+        .route("/api/v1/catalog/groups", get(catalog_groups))
+        .route(
+            "/api/v1/catalog/groups/{group}/artifacts",
+            get(catalog_artifacts),
+        )
+        .route(
+            "/api/v1/catalog/groups/{group}/artifacts/{name}/versions",
+            get(catalog_versions),
+        )
+        .route(
+            "/api/v1/catalog/groups/{group}/artifacts/{name}/{arch}/builds",
+            get(catalog_builds),
+        )
+        .route(
+            "/api/v1/delete/{group}/{name}/{arch}/{selector}/plan",
+            post(plan_delete),
+        )
+        .route(
+            "/api/v1/delete/{group}/{name}/{arch}/{selector}",
+            post(execute_delete),
+        )
         .route("/api/v1/artifacts/{group}/{name}", get(artifact_detail))
         .route("/api/v1/artifacts/{group}/{name}/latest", get(latest_any))
         .route(
@@ -656,7 +893,10 @@ pub fn router(state: AppState) -> Router {
             get(list_builds),
         )
         .route("/api/v1/resolve/{group}/{name}/{arch_or_pin}", get(resolve))
-        .route("/api/v1/download/{group}/{name}/{arch_or_pin}", get(download_by_pin))
+        .route(
+            "/api/v1/download/{group}/{name}/{arch_or_pin}",
+            get(download_by_pin),
+        )
         .route(
             "/api/v1/download/{group}/{name}/{arch_or_pin}/{version}/{seq}",
             get(download_exact),

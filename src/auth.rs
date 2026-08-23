@@ -7,10 +7,10 @@
 //! privileged routes of its own.
 
 use crate::config::AuthConfig;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use axum::extract::FromRequestParts;
-use axum::http::{header, request::Parts, StatusCode};
+use axum::http::{StatusCode, header, request::Parts};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -156,15 +156,26 @@ impl AuthContext {
         }
     }
 
+    pub fn session_cookie(&self, token: &str, max_age: u64) -> String {
+        let secure = if self.config.cookie_secure {
+            "; Secure"
+        } else {
+            ""
+        };
+        format!(
+            "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+        )
+    }
+
     /// Identify a request, returning `None` when no credential matches.
     pub fn authenticate(&self, parts: &Parts) -> Option<Principal> {
-        if let Some(cookie) = cookie_value(parts, SESSION_COOKIE) {
-            if let Some(s) = self.sessions.get(&cookie) {
-                return Some(Principal::Admin {
-                    user: s.user,
-                    via_session: true,
-                });
-            }
+        if let Some(cookie) = cookie_value(parts, SESSION_COOKIE)
+            && let Some(s) = self.sessions.get(&cookie)
+        {
+            return Some(Principal::Admin {
+                user: s.user,
+                via_session: true,
+            });
         }
 
         let header = parts
@@ -260,7 +271,10 @@ where
         let auth: Arc<AuthContext> = axum::extract::FromRef::from_ref(state);
         auth.authenticate(parts)
             .map(ReadAccess)
-            .ok_or(AuthRejection(StatusCode::UNAUTHORIZED, "authentication required"))
+            .ok_or(AuthRejection(
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            ))
     }
 }
 
@@ -273,9 +287,10 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth: Arc<AuthContext> = axum::extract::FromRef::from_ref(state);
-        let principal = auth
-            .authenticate(parts)
-            .ok_or(AuthRejection(StatusCode::UNAUTHORIZED, "authentication required"))?;
+        let principal = auth.authenticate(parts).ok_or(AuthRejection(
+            StatusCode::UNAUTHORIZED,
+            "authentication required",
+        ))?;
 
         let Principal::Admin { via_session, .. } = &principal else {
             return Err(AuthRejection(
@@ -288,7 +303,11 @@ where
         // ambient credential, so a cross-site form cannot forge one.
         if *via_session && parts.method != axum::http::Method::GET {
             let cookie = cookie_value(parts, SESSION_COOKIE).unwrap_or_default();
-            let expected = auth.sessions.get(&cookie).map(|s| s.csrf).unwrap_or_default();
+            let expected = auth
+                .sessions
+                .get(&cookie)
+                .map(|s| s.csrf)
+                .unwrap_or_default();
             let supplied = parts
                 .headers
                 .get("x-csrf-token")
@@ -405,5 +424,17 @@ mod tests {
         let (t2, c2) = s.create("admin");
         assert_ne!(t1, t2);
         assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn secure_cookie_setting_applies_to_create_and_clear() {
+        let auth = AuthContext::new(AuthConfig {
+            read_token: "reader".into(),
+            admin_user: "admin".into(),
+            admin_password_hash: hash_password("pw").unwrap(),
+            cookie_secure: true,
+        });
+        assert!(auth.session_cookie("token", 43200).ends_with("; Secure"));
+        assert!(auth.session_cookie("", 0).ends_with("; Secure"));
     }
 }

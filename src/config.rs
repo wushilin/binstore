@@ -1,4 +1,4 @@
-//! Configuration: server TOML, client `key=value`, and the on-disk sidecar.
+//! Configuration: server/client TOML, legacy client `key=value`, and sidecars.
 //!
 //! The client config and the sidecar are both `key=value` so a shell script can
 //! `source` them directly and get `$read_token` / `$sha256` as variables without
@@ -61,12 +61,20 @@ pub struct StoreConfig {
     pub path_style: bool,
     #[serde(default)]
     pub tls_skip_verify: bool,
+    /// SlateDB polls object storage for manifests and compaction work even with
+    /// one process. This store is deliberately single-instance, so a slower
+    /// maintenance cadence avoids idle S3 reads without delaying local writes.
+    #[serde(default = "default_slatedb_poll")]
+    pub slatedb_poll_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ListenConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Expose `/public/{group}/{artifact}/latest` without authentication.
+    #[serde(default = "default_true")]
+    pub default_public_download: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -76,6 +84,9 @@ pub struct AuthConfig {
     pub admin_user: String,
     /// argon2 PHC string.
     pub admin_password_hash: String,
+    /// Add Secure to browser session cookies. Enable behind HTTPS.
+    #[serde(default = "default_true")]
+    pub cookie_secure: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -88,6 +99,10 @@ pub struct RetentionConfig {
     /// blob belonging to an upload whose metadata row is not yet committed.
     #[serde(default = "default_grace")]
     pub sweep_grace_secs: u64,
+    /// Run retention and orphan/staging sweep periodically. Zero disables the
+    /// background task.
+    #[serde(default = "default_prune_interval")]
+    pub prune_interval_secs: u64,
 }
 
 fn default_region() -> String {
@@ -105,11 +120,18 @@ fn default_keep() -> usize {
 fn default_grace() -> u64 {
     3600
 }
+fn default_prune_interval() -> u64 {
+    3600
+}
+fn default_slatedb_poll() -> u64 {
+    60
+}
 
 impl Default for ListenConfig {
     fn default() -> Self {
         ListenConfig {
             listen: default_listen(),
+            default_public_download: true,
         }
     }
 }
@@ -119,6 +141,7 @@ impl Default for RetentionConfig {
         RetentionConfig {
             keep_per_version: default_keep(),
             sweep_grace_secs: default_grace(),
+            prune_interval_secs: default_prune_interval(),
         }
     }
 }
@@ -191,13 +214,18 @@ pub fn render_kv(pairs: &[(&str, String)]) -> String {
 
 // ---------------------------------------------------------------- client
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     pub endpoint: String,
+    #[serde(default)]
     pub read_token: Option<String>,
+    #[serde(default)]
     pub tls_skip_verify: bool,
     /// Admin credentials, only needed for push/yank/protect/prune.
+    #[serde(default)]
     pub admin_user: Option<String>,
+    #[serde(default)]
     pub admin_password: Option<String>,
 }
 
@@ -207,6 +235,15 @@ impl ClientConfig {
             path: path.into(),
             source,
         })?;
+        if path.extension().is_some_and(|e| e == "toml") {
+            let mut config: ClientConfig =
+                toml::from_str(&text).map_err(|source| ConfigError::Toml {
+                    path: path.into(),
+                    source,
+                })?;
+            config.endpoint = config.endpoint.trim_end_matches('/').to_string();
+            return Ok(config);
+        }
         let kv = parse_kv(&text);
         let endpoint = kv
             .get("endpoint")
@@ -428,8 +465,7 @@ mod tests {
             let (k, v) = line.split_once('=').expect("every line is key=value");
             assert!(!k.contains(' '), "key {k:?} has a space");
             assert!(
-                k.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 "key {k:?} is not a valid shell identifier"
             );
             assert!(!shell_unsafe(v), "value {v:?} needs quoting");
@@ -510,7 +546,10 @@ mod tests {
 
         let meta = Sidecar::path_for(&dest);
         let parsed = Sidecar::parse(&std::fs::read_to_string(&meta).unwrap(), &meta).unwrap();
-        assert_eq!(parsed.source, hostile, "the Rust reader must agree byte-for-byte");
+        assert_eq!(
+            parsed.source, hostile,
+            "the Rust reader must agree byte-for-byte"
+        );
         assert_eq!(parsed.build, 131);
         assert_eq!(parsed.pin.to_string(), "5.0");
         assert_eq!(parsed.version.to_string(), "5.0.1");
@@ -582,6 +621,34 @@ mod tests {
     }
 
     #[test]
+    fn toml_client_config_is_strict_while_legacy_config_remains_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("remote.toml");
+        std::fs::write(
+            &toml_path,
+            "endpoint = 'https://x/'\nread_token = 'token'\ntls_skip_verify = true\n",
+        )
+        .unwrap();
+        let parsed = ClientConfig::load(&toml_path).unwrap();
+        assert_eq!(parsed.endpoint, "https://x");
+        assert!(parsed.tls_skip_verify);
+
+        std::fs::write(&toml_path, "endpoint = 'https://x'\nread_tokn = 'typo'\n").unwrap();
+        assert!(matches!(
+            ClientConfig::load(&toml_path),
+            Err(ConfigError::Toml { .. })
+        ));
+
+        let legacy = dir.path().join("config");
+        std::fs::write(
+            &legacy,
+            "endpoint=https://x\ntls_skip_verify=TRUE\nunknown=ignored\n",
+        )
+        .unwrap();
+        assert!(ClientConfig::load(&legacy).unwrap().tls_skip_verify);
+    }
+
+    #[test]
     fn server_config_parses_with_defaults() {
         let cfg: ServerConfig = toml::from_str(
             r#"
@@ -602,8 +669,15 @@ mod tests {
         assert_eq!(cfg.store.prefix, "localtest");
         assert!(cfg.store.path_style, "path style defaults on");
         assert!(!cfg.store.tls_skip_verify);
+        assert_eq!(cfg.store.slatedb_poll_interval_secs, 60);
+        assert!(
+            cfg.auth.cookie_secure,
+            "browser cookies are secure by default"
+        );
         assert_eq!(cfg.retention.keep_per_version, 20);
         assert_eq!(cfg.retention.sweep_grace_secs, 3600);
+        assert_eq!(cfg.retention.prune_interval_secs, 3600);
         assert_eq!(cfg.server.listen, "0.0.0.0:8080");
+        assert!(cfg.server.default_public_download);
     }
 }
